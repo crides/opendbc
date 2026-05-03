@@ -36,6 +36,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.speed_limit_mgr = SpeedLimitManager(CP, speed_limit_max_kph=120, predicative=False, predicative_speed_limit=False, predicative_curve=False)
     self.speed_limit_predicative_type = 0
     self.force_rhd_for_bsm = False
+    self.acc_18_stock_values = {}
+    self.acc_19_stock_values = {}
     self.acc_type = 0
     self.hca_status_last = None
     self.hca_status_fluct_counter = 0
@@ -456,6 +458,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Additional safety checks performed in CarInterface.
     ret.espDisabled = bool(pt_cp.vl["ESP_21"]["ESP_Tastung_passiv"]) # this is also true for ESC Sport mode
     ret.espActive   = bool(pt_cp.vl["ESP_21"]["ESP_Eingriff"])
+    self.acc_18_stock_values = ext_cp.vl["ACC_18"]
+    self.acc_19_stock_values = ext_cp.vl["ACC_19"]
 
     self.ea_hud_stock_values = cam_cp.vl["EA_02"] if self.CP.flags & VolkswagenFlags.STOCK_EA_PRESENT else {}
     self.ea_control_stock_values = cam_cp.vl["EA_01"] if self.CP.flags & VolkswagenFlags.STOCK_EA_PRESENT else {}
