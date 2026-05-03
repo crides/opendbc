@@ -59,10 +59,12 @@ class CarInterface(CarInterfaceBase):
       ret.steerControlType = structs.CarParams.SteerControlType.curvature
       ret.steerAtStandstill = True
 
-      if any(msg in fingerprint[1] for msg in (0x520, 0x86, 0xFD, 0x13D)):  # Airbag_02, LWI_01, ESP_21, QFK_01
-        ret.networkLocation = NetworkLocation.gateway
-      else:
-        ret.networkLocation = NetworkLocation.fwdCamera
+      # gateway harness: force gateway network location
+      # if any(msg in fingerprint[1] for msg in (0x520, 0x86, 0xFD, 0x13D)):  # Airbag_02, LWI_01, ESP_21, QFK_01
+      ret.networkLocation = NetworkLocation.gateway
+      # else:
+      #   ret.networkLocation = NetworkLocation.fwdCamera
+      #   ret.radarUnavailable = True
 
       if ret.networkLocation == NetworkLocation.gateway:
         ret.radarUnavailable = 0x24F not in fingerprint[0] # Strukturen_01
