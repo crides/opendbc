@@ -271,7 +271,7 @@ class SunnypilotMebLongStateMachine(MebLongStateMachine):
 
 def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk, lower_jerk, upper_control_limit, lower_control_limit,
                              accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held, speed,
-                             travel_assist_available):
+                             travel_assist_available, acc_18):
   # active longitudinal control disables one pedal driving (regen mode) while using overriding mechnism
   # error mitigation when stopping or stopped: (newer gen cars can be very sensitive)
   # - send 0 m stopping distance for cars in kind of parameterized stopping mode (stopping accel -0.2 seen for those cars)
@@ -312,7 +312,7 @@ def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk,
       "SET_ME_0x2FE": 0x2FE, # unclear if neccessary
     })
 
-  commands.append(packer.make_can_msg("ACC_18", bus, values))
+  commands.append(packer.make_can_msg("ACC_18", bus, acc_18))
 
   if travel_assist_available:
     # satisfy car to prevent errors when pressing Travel Assist Button
@@ -353,7 +353,7 @@ def get_desired_gap(distance_bars, desired_gap, current_gap_signal):
   return gap
 
 
-def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit):
+def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, acc_19):
 
   values = {
     "ACC_Status_ACC":                acc_control,
@@ -388,7 +388,7 @@ def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, di
     "SET_ME_0X7FFF":                 0x7FFF, # unknown
   }
 
-  return packer.make_can_msg("ACC_19", bus, values)
+  return packer.make_can_msg("ACC_19", bus, acc_19)
 
 
 def create_aeb_control(packer, bus, CP):
