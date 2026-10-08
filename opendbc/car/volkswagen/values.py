@@ -465,7 +465,7 @@ class CAR(Platforms):
   )
   VOLKSWAGEN_GOLF_MK8 = VolkswagenMQBevoPlatformConfig(
     [VWCarDocs("Volkswagen Golf 2020-25")],
-    VolkswagenCarSpecs(wheelbase=2.62),
+    VolkswagenCarSpecs(mass=1397, wheelbase=2.62),
     chassis_codes={"CD"},
     wmis={WMI.VOLKSWAGEN_EUROPE_CAR},
   )
@@ -665,13 +665,13 @@ class CAR(Platforms):
     [
       VWCarDocs("SEAT Leon 2020-25"),
     ],
-    VolkswagenCarSpecs(wheelbase=2.685),
+    VolkswagenCarSpecs(mass=1300, wheelbase=2.685),
     chassis_codes={"KL"},
     wmis={WMI.SEAT},
   )
   CUPRA_BORN_MK1 = VolkswagenMEBPlatformConfig(
     [VWCarDocs("CUPRA Born 2021-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
-    VolkswagenCarSpecs(wheelbase=2.766),
+    VolkswagenCarSpecs(mass=1956, wheelbase=2.766),
     chassis_codes={"K1"},
     model_years={"N","P"},
     wmis={WMI.SEAT},
