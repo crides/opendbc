@@ -186,7 +186,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         
       if self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
         accel_request = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX))
-        accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held = self.meb_long_state.update(CS, CC, accel_request)
+        accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held, stopping_distance = \
+          self.meb_long_state.update(CS, CC, CC_SP, accel_request)
 
         critical_state = hud_control.visualAlert == VisualAlert.fcw
         if CC_IC.longComfortMode:
@@ -205,7 +206,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                            self.long_limit_control.get_lower_limit() if CC_IC.longComfortMode else 0.,
                                                            accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held,
                                                            CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available,
-                                                           CS.acc_18_stock_values))
+                                                           CS.acc_18_stock_values, stopping_distance))
 
       else:
         starting = actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25)
