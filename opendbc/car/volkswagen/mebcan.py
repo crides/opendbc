@@ -154,6 +154,12 @@ def create_capacitive_wheel_touch(packer, bus, lat_active, klr_stock_values):
 class MebLongStateMachine:
   HOLD_RELEASE_SPEED = 5 * CV.KPH_TO_MS
   LAUNCH_SPEED = 0.3  # m/s, MQBevo stock holds ANFAHREN until the car is moving (seen 0.26-0.5 m/s)
+  # MQBevo: after the hold request the car rolls roughly ACC_Anhalteweg on its own, so send the lead gap
+  # minus a margin to keep, picked by personality (leadDistanceBars: 1 aggressive, 2 standard, 3 relaxed)
+  STOP_MARGINS = {1: 1.5, 2: 2.0, 3: 2.5}  # m
+  STOP_MARGIN_DEFAULT = 2.0  # m
+  STOPPING_DISTANCE_MIN = 0.4  # m, smallest value stock sends; 0 causes a hard brake
+  STOPPING_DISTANCE_MAX = 3.0  # m, stock never sends more than 1.25
 
   def __init__(self, CP, CCP):
     self.CCP = CCP
@@ -169,6 +175,7 @@ class MebLongStateMachine:
     self.acc_hold_type_vals = {v: k for k, v in can_define.dv['ACC_18']['ACC_Anforderung_HMS'].items()}
 
     self.prev_acc_hold_type = self.acc_hold_type_vals['KEINE_ANFORDERUNG']  # no request
+    self.stopping_distance = None  # latched ACC_Anhalteweg for the current hold request
     self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']  # last acc status, read by HUD msg
 
   def _get_acc_status(self, CS, CC) -> int:
@@ -229,7 +236,14 @@ class MebLongStateMachine:
 
     return acc_hold_type
 
-  def update(self, CS, CC, accel) -> tuple[float, int, int, bool, bool]:
+  def _get_stopping_distance(self, CC, CC_SP) -> float:
+    lead = CC_SP.leadOne
+    if not self.mqb_evo or not lead.status:
+      return self.CCP.STOPPING_DISTANCE
+    margin = self.STOP_MARGINS.get(int(CC.hudControl.leadDistanceBars), self.STOP_MARGIN_DEFAULT)
+    return float(min(max(lead.dRel - margin, self.STOPPING_DISTANCE_MIN), self.STOPPING_DISTANCE_MAX))
+
+  def update(self, CS, CC, CC_SP, accel) -> tuple[float, int, int, bool, bool, float]:
     acc_status = self._get_acc_status(CS, CC)
     acc_hold_type = self._get_hold_type(CS, CC)
 
@@ -242,12 +256,20 @@ class MebLongStateMachine:
     # hold requested but the car hasn't reached standstill yet
     braking_to_stop = requesting_hold and not CS.esp_hold_confirmation
 
+    # latch the stopping distance when the hold starts, so it doesn't shrink as the car rolls toward the lead
+    if braking_to_stop:
+      if self.stopping_distance is None:
+        self.stopping_distance = self._get_stopping_distance(CC, CC_SP)
+    else:
+      self.stopping_distance = None
+    stopping_distance = self.stopping_distance if self.stopping_distance is not None else self.CCP.STOPPING_DISTANCE
+
     # driving off from a hold (drives ACC_Anfahren; MQBevo stock never sets it)
     leaving_standstill = acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and not self.mqb_evo
 
     self.prev_acc_hold_type = acc_hold_type
     self.acc_status = acc_status
-    return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill
+    return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, stopping_distance
 
 
 class SunnypilotMebLongStateMachine(MebLongStateMachine):
@@ -263,22 +285,23 @@ class SunnypilotMebLongStateMachine(MebLongStateMachine):
     self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']
     self.acc_enabled = False
 
-  def update(self, CS, CC, accel) -> tuple[float, int, int, bool, bool, bool]:
+  def update(self, CS, CC, CC_SP, accel) -> tuple[float, int, int, bool, bool, bool, float]:
     # Keep the upstream state machine unchanged except while stock AEB is active.
     self.acc_enabled = CC.enabled and not CS.out.stockAeb
     effective_cc = CC if not CS.out.stockAeb else SimpleNamespace(
       enabled=False, longActive=False, cruiseControl=CC.cruiseControl, actuators=CC.actuators,
+      hudControl=CC.hudControl,  # the stopping-distance latch reads the driver's gap bars
     )
-    accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill = super().update(
-      CS, effective_cc, accel,
+    accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, stopping_distance = super().update(
+      CS, effective_cc, CC_SP, accel,
     )
     held = acc_hold_type == self.acc_hold_type_vals['HALTEN'] and CS.esp_hold_confirmation
-    return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, held
+    return accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill, held, stopping_distance
 
 
 def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk, lower_jerk, upper_control_limit, lower_control_limit,
                              accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held, speed,
-                             travel_assist_available, acc_18):
+                             travel_assist_available, acc_18, stopping_distance=None):
   # active longitudinal control disables one pedal driving (regen mode) while using overriding mechnism
   # error mitigation when stopping or stopped: (newer gen cars can be very sensitive)
   # - send 0 m stopping distance for cars in kind of parameterized stopping mode (stopping accel -0.2 seen for those cars)
@@ -290,8 +313,8 @@ def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk,
   commands = []
 
   # ACC_Anhalteweg: when stopping: MEB: values <> 0 the car can execute a hard brake probably if target is too close, MQBEvo: value 0 results in hard brake
-  # MQBevo uses CarControllerParams.STOPPING_DISTANCE (1.25 m): stock camera sends ~1.05-1.25 m with the hold request
-  terminal_rollout = 1.25 if CP.flags & VolkswagenFlags.MQB_EVO else 0
+  # MQBevo uses CarControllerParams.STOPPING_DISTANCE (1.25 m) unless the state machine latched one
+  terminal_rollout = stopping_distance if stopping_distance is not None else (1.25 if CP.flags & VolkswagenFlags.MQB_EVO else 0)
 
   full_stop_no_start = held and not leaving_standstill
 
