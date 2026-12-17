@@ -81,11 +81,15 @@ class TestMebLongitudinal:
     assert not CP_SP.safetyParam & VolkswagenSafetyFlagsSP.MEB_STOCK_ACC
     assert not CP_SP.intelligentCruiseButtonManagementAvailable
 
-  def test_camera_harness_stays_stock(self):
+  def test_camera_harness_forced_gateway(self):
+    # the gateway harness commit forces gateway network location for MEB/MQB_EVO, so a
+    # camera-harness fingerprint no longer keeps the car on stock longitudinal
     CP, CP_SP = get_params(alpha_long=True, gateway=False)
-    assert not CP.alphaLongitudinalAvailable
-    assert not CP.openpilotLongitudinalControl
-    assert CP_SP.safetyParam & VolkswagenSafetyFlagsSP.MEB_STOCK_ACC
+    assert CP.networkLocation == NetworkLocation.gateway
+    assert CP.alphaLongitudinalAvailable
+    assert CP.openpilotLongitudinalControl
+    assert not CP_SP.safetyParam & VolkswagenSafetyFlagsSP.MEB_STOCK_ACC
+    assert not CP_SP.intelligentCruiseButtonManagementAvailable
 
 
 GRA_IDLE = {"COUNTER": 3, "GRA_Hauptschalter": 1, "GRA_Typ_Hauptschalter": 0, "GRA_Codierung": 2, "GRA_Tip_Stufe_2": 0,
