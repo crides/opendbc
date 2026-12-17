@@ -151,11 +151,11 @@ static safety_config volkswagen_meb_init(uint16_t param) {
 
   volkswagen_common_init();
   const uint16_t FLAG_VOLKSWAGEN_MEB_ALT_CRC = 2U;
-  const uint16_t VOLKSWAGEN_PARAM_SP_MEB_STOCK_ACC = 1;
   safety_setup.volkswagen_meb_alt_crc = GET_FLAG(param, FLAG_VOLKSWAGEN_MEB_ALT_CRC);
-  // sunnypilot: MEB stock ACC from the SP param; otherwise the regular long-control flag (alpha long) decides
-  safety_setup.volkswagen_longitudinal = GET_FLAG(param, FLAG_VOLKSWAGEN_LONG_CONTROL) ||
-                                         !GET_FLAG(safety_setup.current_safety_param_sp, VOLKSWAGEN_PARAM_SP_MEB_STOCK_ACC);
+  // openpilot longitudinal only when the interface set the long-control flag (alpha long).
+  // MEB stock ACC runs without it; the SP MEB_STOCK_ACC param is not a reliable signal here because
+  // MQBevo configs (MQB_EVO only) never set it.
+  safety_setup.volkswagen_longitudinal = GET_FLAG(param, FLAG_VOLKSWAGEN_LONG_CONTROL);
   safety_setup.volkswagen_disable_radar = false;
 
 #ifdef ALLOW_DEBUG
