@@ -1,8 +1,9 @@
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag, StrEnum
+from typing import List, Tuple
 
-from opendbc.car import Bus, CanBusBase, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds
+from opendbc.car import Bus, CanBusBase, CarSpecs, DbcDict, DT_CTRL, PlatformConfig, Platforms, structs, uds
 from opendbc.car.lateral import CurvatureSteeringLimits
 from opendbc.can import CANDefine
 from opendbc.car.common.conversions import Conversions as CV
@@ -14,7 +15,10 @@ Ecu = structs.CarParams.Ecu
 NetworkLocation = structs.CarParams.NetworkLocation
 TransmissionType = structs.CarParams.TransmissionType
 GearShifter = structs.CarState.GearShifter
+DashcamOnlyReason = structs.CarParamsIC.DashcamOnlyReason
 Button = namedtuple('Button', ['event_type', 'can_addr', 'can_msg', 'values'])
+
+RADAR_DISABLE_STATE: dict[str, bool] = {"error": False}
 
 
 class CanBus(CanBusBase):
@@ -52,6 +56,8 @@ class CarControllerParams:
   ACC_CONTROL_STEP = 2                     # ACC_06/ACC_07/ACC_System frequency 50Hz
   AEB_CONTROL_STEP = 2                     # ACC_10 frequency 50Hz
   AEB_HUD_STEP = 20                        # ACC_15 frequency 5Hz
+  HCA_STATUS_WATCHDOG_WINDOW_FRAMES = round(5.0 / DT_CTRL)
+  HCA_STATUS_WATCHDOG_ALLOWED_FLUCTUATIONS_PER_SECOND = 2.0
 
   # Documented lateral limits: 3.00 Nm max, rate of change 5.00 Nm/sec.
   # MQB vs PQ maximums are shared, but rate-of-change limited differently
@@ -100,16 +106,21 @@ class CarControllerParams:
         "laneAssistDeactivTrailer": 5,  # "Lane Assist: no function with trailer"
       }
 
-    elif CP.flags & VolkswagenFlags.MEB:
-      self.LDW_STEP = 10                  # LDW_02 message frequency 10Hz
-      self.ACC_HUD_STEP = 6
+    elif CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
+      self.AEB_CONTROL_STEP        = 100   # AWV_03 message frequency 1Hz
+      self.AEB_HUD_STEP            = 20    # MEB_AWV_01 message frequency 5Hz
+      self.LDW_STEP                = 10    # LDW_02 message frequency 10Hz
+      self.ACC_HUD_STEP            = 6     # MEB_ACC_01 message frequency 16Hz
       self.KLR_01_STEP = 6                # KLR_01 message frequency 17Hz
-      self.STEER_DRIVER_ALLOWANCE = 100   # Driver torque 1.0 Nm, begin steering reduction from MAX
-      self.STEER_DRIVER_MAX = 300         # Driver torque 3.0 Nm, stop steering reduction at MIN
-      self.STEERING_POWER_MAX = 50        # HCA_03 maximum steering power, percentage
-      self.STEERING_POWER_MIN = 4         # HCA_03 minimum steering power, percentage
-      self.STEERING_POWER_STEP = 2        # HCA_03 steering power counter steps
-
+      self.HCA_STATUS_WATCHDOG_MAX_FLUCTUATION_FRAMES = round(self.HCA_STATUS_WATCHDOG_WINDOW_FRAMES *
+                                                               DT_CTRL * self.HCA_STATUS_WATCHDOG_ALLOWED_FLUCTUATIONS_PER_SECOND)
+      self.STEER_DRIVER_ALLOWANCE  = 60    # Driver torque 0.6 Nm, begin steering reduction from MAX
+      self.STEER_DRIVER_SLIGHT_PRESS = 15  # Driver torque 0.15 Nm for slight steering override detection
+      self.STEER_DRIVER_MAX        = 300   # Driver torque 3.0 Nm, stop steering reduction at MIN
+      self.STEERING_POWER_MAX      = 50    # HCA_03 maximum steering power, percentage
+      self.STEERING_POWER_MIN      = 4     # HCA_03 minimum steering power, percentage
+      self.STEERING_POWER_STEP     = 2     # HCA_03 steering power counter steps
+      
       self.CURVATURE_MAX = 0.195          # Max curvature for steering command, m^-1
       self.CURVATURE_LIMITS = CurvatureSteeringLimits(self.CURVATURE_MAX)
 
@@ -117,22 +128,39 @@ class CarControllerParams:
       self.ACCEL_INACTIVE = 3.01  # m/s^2
       self.JERK_LIMIT = 4.0  # m/s^3
 
-      self.shifter_values = can_define.dv["Getriebe_11"]["GE_Fahrstufe"]
+      if CP.flags & VolkswagenFlags.ALT_GEAR:
+        self.shifter_values = can_define.dv["Gateway_73"]["GE_Fahrstufe"]
+      else:
+        self.shifter_values = can_define.dv["Getriebe_11"]["GE_Fahrstufe"]
+      
       self.hca_status_values = can_define.dv["QFK_01"]["LatCon_HCA_Status"]
 
-      self.BUTTONS = [
+      BASE_BUTTONS = [
         Button(structs.CarState.ButtonEvent.Type.setCruise, "GRA_ACC_01", "GRA_Tip_Setzen", [1]),
         Button(structs.CarState.ButtonEvent.Type.resumeCruise, "GRA_ACC_01", "GRA_Tip_Wiederaufnahme", [1]),
         Button(structs.CarState.ButtonEvent.Type.accelCruise, "GRA_ACC_01", "GRA_Tip_Hoch", [1]),
         Button(structs.CarState.ButtonEvent.Type.decelCruise, "GRA_ACC_01", "GRA_Tip_Runter", [1]),
-        Button(structs.CarState.ButtonEvent.Type.cancel, "GRA_ACC_01", "GRA_Abbrechen", [1]),
         Button(structs.CarState.ButtonEvent.Type.gapAdjustCruise, "GRA_ACC_01", "GRA_Verstellung_Zeitluecke", [3]),
+      ]
+
+      self.BUTTONS = BASE_BUTTONS + [
+        Button(structs.CarState.ButtonEvent.Type.cancel, "GRA_ACC_01", "GRA_Hauptschalter", [1]), # main button cancels ACC operation when ACC active
+      ]
+
+      self.BUTTONS_ALT = BASE_BUTTONS + [
+        Button(structs.CarState.ButtonEvent.Type.cancel, "GRA_ACC_01", "GRA_Abbrechen", [1]), # there is a physical cancel button
       ]
 
       self.LDW_MESSAGES = {
         "none": 0,                        # Nothing to display
         "laneAssistTakeOverUrgent": 4,    # "Lane Assist: Please Take Over Steering" (red)
         "laneAssistTakeOver": 8,          # "Lane Assist: Please Take Over Steering" (white)
+      }
+
+      self.LDW_SOUNDS = {
+        "None": 0,                        # No sound
+        "Chime": 1,                       # Play a chime
+        "Beep": 2,                        # Play a loud beep
       }
 
     else:
@@ -210,26 +238,38 @@ class WMI(StrEnum):
   VOLKSWAGEN_EUROPE_SUV = "WVG"
   VOLKSWAGEN_EUROPE_CAR = "WVW"
   VOLKSWAGEN_GROUP_RUS = "XW8"
+  FORD_EUROPE_CAR = "WF0"
 
 
 class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
-  MEB_ALT_CRC = 2
+  ALT_CRC_VARIANT_1 = 2
+  DISABLE_RADAR = 8
 
 
 class VolkswagenFlags(IntFlag):
   # Detected flags
-  STOCK_HCA_PRESENT = 1
-  KOMBI_PRESENT = 4
-  ALT_GEAR = 32
-  STOCK_KLR_PRESENT = 64
-  HAS_BSM = 256  # blind spot monitoring
+  STOCK_HCA_PRESENT         = 2 ** 0
+  KOMBI_PRESENT             = 2 ** 2
+  STOCK_KLR_PRESENT         = 2 ** 6
+  STOCK_PSD_PRESENT         = 2 ** 5
+  STOCK_PSD_06_PRESENT      = 2 ** 10
+  STOCK_DIAGNOSE_01_PRESENT = 2 ** 11
+  ALT_GEAR                  = 2 ** 9
+  DISABLE_RADAR             = 2 ** 12
+  STOCK_EA_PRESENT          = 2 ** 14
+  STOCK_VZE_PRESENT         = 2 ** 15
+  CLUSTER_NO_TA_LANES       = 2 ** 16
+  HAS_BSM                   = 2 ** 18  # blind spot monitoring
 
   # Static flags
-  PQ = 2
-  MLB = 8
-  MEB = 16
-  MEB_GEN2 = 128
+  PQ           = 2 ** 1
+  MEB          = 2 ** 4
+  MEB_GEN2     = 2 ** 7
+  MQB_EVO      = 2 ** 8
+  MQB_EVO_GEN2 = 2 ** 13
+  MLB          = 2 ** 3
+  FORD_CAR     = 2 ** 17
 
 
 @dataclass
@@ -237,6 +277,7 @@ class VolkswagenMLBPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'vw_mlb'})
   chassis_codes: set[str] = field(default_factory=set)
   wmis: set[WMI] = field(default_factory=set)
+  model_years: set[str] = field(default_factory=set)
 
   def init(self):
     self.flags |= VolkswagenFlags.MLB
@@ -249,6 +290,7 @@ class VolkswagenMQBPlatformConfig(PlatformConfig):
   # on camera-integrated cars, as we lose too many ECUs to reliably identify the vehicle
   chassis_codes: set[str] = field(default_factory=set)
   wmis: set[WMI] = field(default_factory=set)
+  model_years: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -256,11 +298,25 @@ class VolkswagenMEBPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'vw_meb_generated', Bus.radar: 'vw_meb_generated'})
   chassis_codes: set[str] = field(default_factory=set)
   wmis: set[WMI] = field(default_factory=set)
+  model_years: set[str] = field(default_factory=set)
 
   def init(self):
     self.flags |= VolkswagenFlags.MEB
     if self.flags & VolkswagenFlags.MEB_GEN2:
       self.dbc_dict = {Bus.pt: 'vw_meb_2024_generated', Bus.radar: 'vw_meb_2024_generated'}
+
+
+@dataclass
+class VolkswagenMQBevoPlatformConfig(PlatformConfig):
+  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'vw_mqbevo_generated', Bus.radar: 'vw_mqbevo_generated'})
+  chassis_codes: set[str] = field(default_factory=set)
+  wmis: set[WMI] = field(default_factory=set)
+  model_years: set[str] = field(default_factory=set)
+
+  def init(self):
+    self.flags |= VolkswagenFlags.MQB_EVO
+    if self.flags & VolkswagenFlags.MQB_EVO_GEN2:
+      self.dbc_dict = {Bus.pt: 'vw_mqbevo_2024_generated', Bus.radar: 'vw_mqbevo_2024_generated'}
 
 
 @dataclass
@@ -301,6 +357,9 @@ class Footnote(Enum):
     "Model-years 2022 and beyond may have a combined CAN gateway and BCM, which is supported by openpilot " +
     "in software, but doesn't yet have a harness available from the comma store.",
     Column.HARDWARE)
+  FORD_MEB = CarFootnote(
+    "Some Ford models are based on Volkswagen MEB plattform.",
+    Column.MODEL)
 
 
 @dataclass
@@ -313,6 +372,9 @@ class VWCarDocs(CarDocs):
     self.footnotes.append(Footnote.VW_EXP_LONG)
     if "SKODA" in CP.carFingerprint:
       self.footnotes.append(Footnote.SKODA_HEATED_WINDSHIELD)
+      
+    if "FORD" in CP.carFingerprint:
+      self.footnotes.append(Footnote.FORD_MEB)
 
     if abs(CP.minSteerSpeed - CarControllerParams.DEFAULT_MIN_STEER_SPEED) < 1e-3:
       self.min_steer_speed = 0
@@ -323,8 +385,15 @@ class VWCarDocs(CarDocs):
 # FW_VERSIONS for that existing CAR.
 
 class CAR(Platforms):
-  config: VolkswagenMQBPlatformConfig | VolkswagenPQPlatformConfig | VolkswagenMEBPlatformConfig
+  config: VolkswagenMQBPlatformConfig | VolkswagenMQBevoPlatformConfig | VolkswagenPQPlatformConfig | VolkswagenMEBPlatformConfig
 
+  FORD_EXPLORER_EV_MK1 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Ford Explorer EV Limited 2024-25", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
+    VolkswagenCarSpecs(wheelbase=2.77),
+    chassis_codes={"EF"},
+    wmis={WMI.FORD_EUROPE_CAR},
+    flags=VolkswagenFlags.MEB_GEN2 | VolkswagenFlags.FORD_CAR,
+  )
   VOLKSWAGEN_ARTEON_MK1 = VolkswagenMQBPlatformConfig(
     [
       VWCarDocs("Volkswagen Arteon 2018-23", video="https://youtu.be/FAomFKPFlDA"),
@@ -354,8 +423,17 @@ class CAR(Platforms):
       VWCarDocs("Volkswagen Caddy 2019"),
       VWCarDocs("Volkswagen Caddy Maxi 2019"),
     ],
-    VolkswagenCarSpecs(wheelbase=2.6, minSteerSpeed=21 * CV.KPH_TO_MS),
+    VolkswagenCarSpecs(wheelbase=2.682, steerRatio=15.5, centerToFrontRatio=0.505,
+                       tireStiffnessFactor=1.1, minSteerSpeed=21 * CV.KPH_TO_MS),
     chassis_codes={"2K"},
+    wmis={WMI.VOLKSWAGEN_COMMERCIAL_BUS_VAN},
+  )
+  VOLKSWAGEN_CADDY_MK5 = VolkswagenMQBevoPlatformConfig(
+    [
+      VWCarDocs("Volkswagen Caddy Maxi 2021-26"),
+    ],
+    VolkswagenCarSpecs(wheelbase=2.970),
+    chassis_codes={"SK"},
     wmis={WMI.VOLKSWAGEN_COMMERCIAL_BUS_VAN},
   )
   VOLKSWAGEN_CRAFTER_MK2 = VolkswagenMQBPlatformConfig(
@@ -385,19 +463,43 @@ class CAR(Platforms):
     chassis_codes={"5G", "AU", "BA", "BE"},
     wmis={WMI.VOLKSWAGEN_MEXICO_CAR, WMI.VOLKSWAGEN_EUROPE_CAR},
   )
+  VOLKSWAGEN_GOLF_MK8 = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Volkswagen Golf 2020-25")],
+    VolkswagenCarSpecs(wheelbase=2.62),
+    chassis_codes={"CD"},
+    wmis={WMI.VOLKSWAGEN_EUROPE_CAR},
+  )
+  VOLKSWAGEN_ID3_MK1 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Volkswagen ID.3 2020-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
+    VolkswagenCarSpecs(wheelbase=2.77),
+    chassis_codes={"E1"},
+    wmis={WMI.VOLKSWAGEN_USA_SUV, WMI.VOLKSWAGEN_EUROPE_CAR},
+    model_years={"L","M","N","P"},
+  )
+  VOLKSWAGEN_ID3_MK2 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Volkswagen ID.3 2024-25", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
+    VolkswagenCarSpecs(wheelbase=2.77),
+    chassis_codes={"E1"},
+    wmis={WMI.VOLKSWAGEN_USA_SUV, WMI.VOLKSWAGEN_EUROPE_CAR},
+    model_years={"R","S"},
+    flags=VolkswagenFlags.MEB_GEN2,
+  )
   VOLKSWAGEN_ID4_MK1 = VolkswagenMEBPlatformConfig(
     [
       VWCarDocs("Volkswagen ID.4 2021-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[]),
+      VWCarDocs("Volkswagen ID.5 2022-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[]),
     ],
     VolkswagenCarSpecs(wheelbase=2.77),
     chassis_codes={"E2"},
     wmis={WMI.VOLKSWAGEN_USA_SUV, WMI.VOLKSWAGEN_EUROPE_CAR, WMI.VOLKSWAGEN_EUROPE_SUV},
+    #model_years={"M","N","P"},
   )
   VOLKSWAGEN_ID4_MK2 = VolkswagenMEBPlatformConfig(
     [VWCarDocs("Volkswagen ID.4 2024-25", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
     VolkswagenCarSpecs(wheelbase=2.77),
     chassis_codes={"E8"},
     wmis={WMI.VOLKSWAGEN_USA_SUV, WMI.VOLKSWAGEN_EUROPE_CAR, WMI.VOLKSWAGEN_EUROPE_SUV},
+    #model_years={"R","S"},
     flags=VolkswagenFlags.MEB_GEN2,
   )
   VOLKSWAGEN_JETTA_MK6 = VolkswagenPQPlatformConfig(
@@ -502,6 +604,14 @@ class CAR(Platforms):
     chassis_codes={"8V", "FF"},
     wmis={WMI.AUDI_GERMANY_CAR, WMI.AUDI_SPORT, WMI.VOLKSWAGEN_CHINA_FAW},
   )
+  AUDI_A3_MK4 = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Audi RS3 2026")],
+    VolkswagenCarSpecs(wheelbase=2.631),
+    chassis_codes={"GY"},
+    wmis={WMI.AUDI_EUROPE_MPV},
+    #model_years={"T"},
+    flags=VolkswagenFlags.MQB_EVO_GEN2 | VolkswagenFlags.CLUSTER_NO_TA_LANES,
+  )
   AUDI_Q2_MK1 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Audi Q2 2018")],
     VolkswagenCarSpecs(wheelbase=2.61),
@@ -513,6 +623,21 @@ class CAR(Platforms):
     VolkswagenCarSpecs(wheelbase=2.68),
     chassis_codes={"8U", "F3", "FS"},
     wmis={WMI.AUDI_EUROPE_MPV, WMI.AUDI_GERMANY_CAR, WMI.VOLKSWAGEN_CHINA_FAW},
+  )
+  AUDI_Q4_MK1 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Audi Q4 2021-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
+    VolkswagenCarSpecs(wheelbase=2.764),
+    chassis_codes={"FZ"},
+    wmis={WMI.AUDI_EUROPE_MPV},
+    model_years={"M","N","P"},
+  )
+  AUDI_Q4_MK2 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Audi Q4 2024-25", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
+    VolkswagenCarSpecs(wheelbase=2.764),
+    chassis_codes={"FZ"},
+    wmis={WMI.AUDI_EUROPE_MPV},
+    model_years={"R","S"},
+    flags=VolkswagenFlags.MEB_GEN2,
   )
   AUDI_Q5_MK1 = VolkswagenMLBPlatformConfig(
     [VWCarDocs("Audi Q5 2013-17")],
@@ -536,11 +661,35 @@ class CAR(Platforms):
     chassis_codes={"5F"},
     wmis={WMI.SEAT},
   )
+  SEAT_LEON_MK4 = VolkswagenMQBevoPlatformConfig(
+    [
+      VWCarDocs("SEAT Leon 2020-25"),
+    ],
+    VolkswagenCarSpecs(wheelbase=2.685),
+    chassis_codes={"KL"},
+    wmis={WMI.SEAT},
+  )
   CUPRA_BORN_MK1 = VolkswagenMEBPlatformConfig(
     [VWCarDocs("CUPRA Born 2021-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[])],
     VolkswagenCarSpecs(wheelbase=2.766),
     chassis_codes={"K1"},
+    model_years={"N","P"},
     wmis={WMI.SEAT},
+  )
+  SKODA_ENYAQ_MK1 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Škoda Enyaq 2021-23", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[]),],
+    VolkswagenCarSpecs(wheelbase=2.77),
+    chassis_codes={"NY"},
+    model_years={"M","N","P"},
+    wmis={WMI.SKODA},
+  )
+  SKODA_ENYAQ_MK2 = VolkswagenMEBPlatformConfig(
+    [VWCarDocs("Škoda Enyaq 2024-25", car_parts=CarParts.common([CarHarness.vw_meb]), footnotes=[]),],
+    VolkswagenCarSpecs(wheelbase=2.77),
+    chassis_codes={"NY"},
+    model_years={"R", "S"},
+    wmis={WMI.SKODA},
+    flags=VolkswagenFlags.MEB_GEN2,
   )
   SKODA_FABIA_MK4 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Škoda Fabia 2022-23", footnotes=[Footnote.VW_MQB_A0])],
@@ -579,6 +728,12 @@ class CAR(Platforms):
     chassis_codes={"NE"},
     wmis={WMI.SKODA},
   )
+  SKODA_OCTAVIA_MK4 = VolkswagenMQBevoPlatformConfig(
+    [VWCarDocs("Škoda Octavia 2020-24")],
+    VolkswagenCarSpecs(wheelbase=2.686),
+    chassis_codes={"NX"},
+    wmis={WMI.SKODA},
+  )
   SKODA_SUPERB_MK3 = VolkswagenMQBPlatformConfig(
     [VWCarDocs("Škoda Superb 2015-22")],
     VolkswagenCarSpecs(wheelbase=2.84),
@@ -600,6 +755,7 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
   # https://www.clubvw.org.au/vwreference/vwvin
   vin_obj = Vin(vin)
   chassis_code = vin_obj.vds[3:5]
+  model_year = vin_obj.vis[0]
 
   for platform in CAR:
     valid_ecus = set()
@@ -620,6 +776,8 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
       continue
 
     if vin_obj.wmi in platform.config.wmis and chassis_code in platform.config.chassis_codes:
+      if platform.config.model_years and model_year not in platform.config.model_years:
+        continue
       candidates.add(platform)
 
   return {str(c) for c in candidates}
@@ -645,6 +803,7 @@ VOLKSWAGEN_VERSION_REQUEST_MULTI = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFI
 VOLKSWAGEN_VERSION_RESPONSE = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0x40])
 
 VOLKSWAGEN_RX_OFFSET = 0x6a
+VOLKSWAGEN_RX_OFFSET_CANFD = 0x20000
 
 FW_QUERY_CONFIG = FwQueryConfig(
   fw_version_regex=br"\xf1\x87[\x00-\xff]{17,58}",
@@ -652,10 +811,11 @@ FW_QUERY_CONFIG = FwQueryConfig(
     Request(
       [VOLKSWAGEN_VERSION_REQUEST_MULTI],
       [VOLKSWAGEN_VERSION_RESPONSE],
-      whitelist_ecus=[Ecu.srs, Ecu.eps, Ecu.fwdRadar, Ecu.fwdCamera],
+      whitelist_ecus=[Ecu.srs, Ecu.eps, Ecu.fwdRadar, Ecu.fwdCamera, Ecu.parkingAdas, Ecu.cornerRadar, Ecu.adas],
       rx_offset=VOLKSWAGEN_RX_OFFSET,
       bus=bus,
       obd_multiplexing=obd_multiplexing,
+      filter_mask=[(0x7FF, 0x700)],
     ),
     Request(
       [VOLKSWAGEN_VERSION_REQUEST_MULTI],
@@ -663,10 +823,23 @@ FW_QUERY_CONFIG = FwQueryConfig(
       whitelist_ecus=[Ecu.engine, Ecu.transmission],
       bus=bus,
       obd_multiplexing=obd_multiplexing,
+      filter_mask=[(0x7FF, 0x700)],
+    ),
+    Request(
+      [VOLKSWAGEN_VERSION_REQUEST_MULTI],
+      [VOLKSWAGEN_VERSION_RESPONSE],
+      whitelist_ecus=[Ecu.engine, Ecu.inverter],
+      rx_offset=VOLKSWAGEN_RX_OFFSET_CANFD,
+      bus=bus,
+      obd_multiplexing=obd_multiplexing,
+      filter_mask=[(0x1FFFFF00, 0x17FC0000)],
     ),
   ]],
   non_essential_ecus={Ecu.eps: list(CAR)},
-  extra_ecus=[(Ecu.fwdCamera, 0x74f, None)],
+  extra_ecus=[(Ecu.fwdCamera, 0x74f, None),
+              (Ecu.parkingAdas, 0x70a, None),
+              (Ecu.cornerRadar, 0x74e, None),
+              (Ecu.adas, 0x769, None)],
   match_fw_to_car_fuzzy=match_fw_to_car_fuzzy,
 )
 

@@ -346,8 +346,8 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
       for addr, dat, bus in msgs:
         safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
       safety.safety_tick()
-      cs, _ = ci.update([(t, msgs + loopback)])
-      actuators, sends = ci.apply(car_control(lat, desired(i)), car_control_sp(), t)
+      cs, _, _ = ci.update([(t, msgs + loopback)])
+      actuators, sends = ci.apply(car_control(lat, desired(i)), car_control_sp(), structs.CarControlIC(), t)
       allowed = [bool(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))) for addr, dat, bus in sends]
       # the panda reports what it refused (src 192) and returns what it sent (src 128)
       loopback = [(addr, dat, bus + (128 if ok else 192)) for (addr, dat, bus), ok in zip(sends, allowed, strict=True)]
@@ -715,9 +715,9 @@ def test_controller_writes_nothing_into_carstate():
   seen = []
   orig = carcontroller.CarController.update
 
-  def update(self, CC, CC_SP, CS, now_nanos):
+  def update(self, CC, CC_SP, CC_IC, CS, now_nanos):
     before = _angle_state(CS)
-    r = orig(self, CC, CC_SP, CS, now_nanos)
+    r = orig(self, CC, CC_SP, CC_IC, CS, now_nanos)
     seen.append(before == _angle_state(CS) and not hasattr(CS, "angle_cause"))
     return r
   carcontroller.CarController.update = update

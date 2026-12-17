@@ -132,7 +132,7 @@ class TestStockFcw:
   NEAR_WALL = (bytes.fromhex("51114706502ace73"), bytes.fromhex("4d0d3706502ad294"), bytes.fromhex("47071f06502ad294"))
 
   def feed_21d(self, CI, payload, i=0):
-    ret, _ = feed(CI, i, (CAM_EMPTY, payload, 2))
+    ret, _, _ = feed(CI, i, (CAM_EMPTY, payload, 2))
     return ret
 
   def test_close_object_is_not_fcw(self):
@@ -143,14 +143,14 @@ class TestStockFcw:
 
   def test_no_fcw_before_first_camera_frame(self):
     # the parser reads every camera signal as 0 before the first frame
-    ret, _ = teardown_ci().update([(0, [])])
+    ret, _, _ = teardown_ci().update([(0, [])])
     assert ret.stockFcw is False
 
   def test_ped_warning_bit_sets_fcw(self):
     # never observed in 1.57M corpus frames, wired for coverage: PED_WARNING is bit 9
     CI = teardown_ci()
     self.feed_21d(CI, self.IDLE)
-    ret, _ = feed(CI, 1, (CAM_PEDESTRIAN, bytes.fromhex("07fa3c0000000000"), 2), (CAM_EMPTY, self.IDLE, 2))
+    ret, _, _ = feed(CI, 1, (CAM_PEDESTRIAN, bytes.fromhex("07fa3c0000000000"), 2), (CAM_EMPTY, self.IDLE, 2))
     assert ret.stockFcw is True
 
 
@@ -190,7 +190,7 @@ def feed_guard(CI, secs, radar_alive, start_frame=0, acc_active=False):
     msgs.append(pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}))
     if radar_alive:
       msgs.append(mazdacan.create_acc_command(pk, 0, i, 0., long_active=False, acc_available=True))
-    ret, _ = feed(CI, i, *msgs)
+    ret, _, _ = feed(CI, i, *msgs)
   return ret, start_frame + n
 
 
@@ -285,7 +285,7 @@ class TestTwoMasterGuard:
     ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, start_frame=n)
     assert ret.cruiseState.available
     for i in range(n, n + 30):  # 0.3 s of nothing at all, past both witness windows
-      ret, _ = feed(CI, i)
+      ret, _, _ = feed(CI, i)
     n += 30
     assert not CI.CS.radar_bus_healthy
     assert not CI.CS.stock_radar_gone  # the silence is the bus, not evidence
@@ -300,7 +300,7 @@ class TestTwoMasterGuard:
     CI = teardown_ci()
     ret = None
     for i in range(int((GUARD_T + 1.0) / DT_CTRL)):
-      ret, _ = feed(CI, i)
+      ret, _, _ = feed(CI, i)
     assert not CI.CS.stock_radar_gone
     assert not ret.cruiseState.available
 
@@ -344,7 +344,7 @@ class TestMainOffDebounce:
     CI.CC.radar_session.control_active = True
     n = int((GUARD_T + 0.5) / DT_CTRL)
     for i in range(n):
-      ret, _ = feed(CI, i, pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 1}), pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}))
+      ret, _, _ = feed(CI, i, pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 1}), pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}))
     assert ret.cruiseState.available
     return pk, n
 
@@ -353,7 +353,7 @@ class TestMainOffDebounce:
     # one PEDALS sample per feed
     ret = None
     for i in range(n0, n0 + samples):
-      ret, _ = feed(CI, i, pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}), pk.make_can_msg("PEDALS", 0, {"ACC_OFF": int(armed), "BRAKE_ON": int(brake)}))
+      ret, _, _ = feed(CI, i, pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}), pk.make_can_msg("PEDALS", 0, {"ACC_OFF": int(armed), "BRAKE_ON": int(brake)}))
     return ret, n0 + samples
 
   @pytest.mark.parametrize("brake", [True, False], ids=["brake", "no_brake"])
@@ -390,7 +390,7 @@ class TestMainOffDebounce:
       msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0})]
       if (i - n) % 2 == 0:
         msgs.append(pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 0, "BRAKE_ON": 1}))
-      ret, _ = feed(CI, i, *msgs)
+      ret, _, _ = feed(CI, i, *msgs)
     assert ret.cruiseState.available
 
   def test_debounce_is_the_panda_s(self):

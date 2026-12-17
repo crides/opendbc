@@ -66,7 +66,7 @@ class TestStockFcw:
   NEAR_WALL = (bytes.fromhex("51114706502ace73"), bytes.fromhex("4d0d3706502ad294"), bytes.fromhex("47071f06502ad294"))
 
   def feed_21d(self, CI, payload, i=0):
-    ret, _ = feed(CI, i, (CAM_EMPTY, payload, 2))
+    ret, _, _ = feed(CI, i, (CAM_EMPTY, payload, 2))
     return ret
 
   def test_close_object_is_not_fcw(self):
@@ -77,14 +77,14 @@ class TestStockFcw:
 
   def test_no_fcw_before_first_camera_frame(self):
     # the parser reads every camera signal as 0 before the first frame
-    ret, _ = car_interface().update([(0, [])])
+    ret, _, _ = car_interface().update([(0, [])])
     assert ret.stockFcw is False
 
   def test_ped_warning_bit_sets_fcw(self):
     # never observed in 1.57M corpus frames, wired for coverage: PED_WARNING is bit 9
     CI = car_interface()
     self.feed_21d(CI, self.IDLE)
-    ret, _ = feed(CI, 1, (CAM_PEDESTRIAN, bytes.fromhex("07fa3c0000000000"), 2), (CAM_EMPTY, self.IDLE, 2))
+    ret, _, _ = feed(CI, 1, (CAM_PEDESTRIAN, bytes.fromhex("07fa3c0000000000"), 2), (CAM_EMPTY, self.IDLE, 2))
     assert ret.stockFcw is True
 
 
@@ -138,7 +138,7 @@ class TestStockRadarAlerts:
   def test_teardown_reads_no_radar(self):
     # the teardown silences the radar: its frames are never registered, so canValid does not wait on them
     CI = car_interface(alpha_long=True, teardown=True)
-    ret, _ = feed(CI, 0, (CRZ_CTRL, self.WARNING, 0))
+    ret, _, _ = feed(CI, 0, (CRZ_CTRL, self.WARNING, 0))
     assert ret.stockFcw is False
     assert CRZ_CTRL not in CI.can_parsers[Bus.pt].addresses
 
@@ -179,7 +179,7 @@ def speed_limit(*msgs):
   CI = car_interface()
   ret_sp = None
   for i in range(2):
-    _, ret_sp = feed(CI, i, *msgs)
+    _, ret_sp, _ = feed(CI, i, *msgs)
   return ret_sp.speedLimit
 
 
@@ -275,7 +275,7 @@ class TestCruiseStandstill:
       msgs = [pk.make_can_msg("PEDALS", 0, {"STANDSTILL": 1}), pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0})]
       if alpha_long:
         msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "COUNTER": i, **crz_info}))
-      ret, _ = feed(CI, i, *msgs)
+      ret, _, _ = feed(CI, i, *msgs)
     return ret.cruiseState.standstill
 
   def test_stock_long_reports_the_pcm_bit(self):
@@ -314,7 +314,7 @@ class TestRaceMonitor:
         msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "ACCEL_CMD": radar_accel, "COUNTER": (i // 2) % 16}))
         if race_accel is not None:
           msgs.append((CRZ_INFO, mazdacan.create_accel_request(pk, (i // 2 + 1) % 16, race_accel)[1], 128))
-      ret, _ = feed(CI, i, *msgs)
+      ret, _, _ = feed(CI, i, *msgs)
     return ret, start + n
 
   def test_radar_fields_parsed(self):
@@ -434,7 +434,7 @@ class SteerRateRig:
 
   def step(self, request, effective, blocked, speed_kph=40., driver_torque=0, track_state=0, lkas_fault=0, extra=()):
     self.frame += 1
-    ret, _ = feed(self.CI, self.frame, *extra,
+    ret, _, _ = feed(self.CI, self.frame, *extra,
                   self.packer.make_can_msg("STEER_RATE", 0, {"LKAS_REQUEST": request, "LKAS_EFFECTIVE": effective, "LKAS_BLOCK": blocked,
                                                              "LKAS_TRACK_STATE": track_state, "LKAS_FAULT": lkas_fault}),
                   self.packer.make_can_msg("WHEEL_SPEEDS", 0, {"FL": speed_kph, "FR": speed_kph, "RL": speed_kph, "RR": speed_kph}),
@@ -571,7 +571,7 @@ class TestRefusalAlert:
       else:
         msg = rig.packer.make_can_msg("CAM_LANEINFO", 2, {"LANE_LINES": 0})
       rig.frame += 1
-      ret, _ = feed(rig.CI, rig.frame, msg)
+      ret, _, _ = feed(rig.CI, rig.frame, msg)
       assert ret.invalidLkasSetting
       ret = self.hold(rig, 400)
       assert not ret.steerFaultTemporary
@@ -585,7 +585,7 @@ class TestTjaButtonEvents:
   ButtonType = structs.CarState.ButtonEvent.Type
 
   def _btns(self, CI, pk, i, **values):
-    ret, _ = feed(CI, i, pk.make_can_msg("CRZ_BTNS", 0, values))
+    ret, _, _ = feed(CI, i, pk.make_can_msg("CRZ_BTNS", 0, values))
     return ret
 
   def _declared(self):
@@ -824,16 +824,16 @@ class TestMrccButtonEvent:
     CI = car_interface()
     CI.CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON
     pk = packer()
-    ret, _ = feed(CI, 0, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 1}))
+    ret, _, _ = feed(CI, 0, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 1}))
     assert not ret.buttonEvents
-    ret, _ = feed(CI, 1, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 0, "BIT1_INV": 1}))
+    ret, _, _ = feed(CI, 1, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 0, "BIT1_INV": 1}))
     assert [(be.type, be.pressed) for be in ret.buttonEvents] == [(ButtonType.mainCruise, True)]
 
   def test_press_is_invisible_on_an_undeclared_car(self):
     CI = car_interface()
     pk = packer()
-    ret, _ = feed(CI, 0, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 1}))
-    ret, _ = feed(CI, 1, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 0, "BIT1_INV": 1}))
+    ret, _, _ = feed(CI, 0, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 1}))
+    ret, _, _ = feed(CI, 1, pk.make_can_msg("CRZ_BTNS", 0, {"BIT1": 0, "BIT1_INV": 1}))
     assert not ret.buttonEvents
     assert CI.CS.mrcc_button == 0
 
@@ -916,7 +916,7 @@ class TestGasPressed:
     pk = packer()
     out = []
     for i, frames in enumerate(frames_per_update, start):
-      ret, _ = feed(CI, i, *[pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 80, "PEDAL_GAS": g}) for g in frames])
+      ret, _, _ = feed(CI, i, *[pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 80, "PEDAL_GAS": g}) for g in frames])
       out.append(ret.gasPressed)
     return out
 

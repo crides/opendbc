@@ -14,7 +14,7 @@ from opendbc.car.chrysler.chryslercan import chrysler_checksum, fca_giorgio_chec
 from opendbc.car.hyundai.hyundaican import hyundai_can_checksum
 from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 from opendbc.car.volkswagen.mlbcan import volkswagen_mlb_checksum
-from opendbc.car.volkswagen.mqbcan import volkswagen_meb_alt_crc_checksum, volkswagen_mqb_meb_checksum, xor_checksum
+from opendbc.car.volkswagen.mqbcan import volkswagen_mqb_meb_gen2_checksum, volkswagen_mqb_meb_checksum, xor_checksum
 from opendbc.car.tesla.teslacan import tesla_checksum
 from opendbc.car.body.bodycan import body_checksum
 from opendbc.car.byd.bydcan import byd_checksum
@@ -45,7 +45,8 @@ class SignalType:
   FORD_CHECKSUM = 16
   MG_CHECKSUM = 17
   HYUNDAI_CHECKSUM = 18
-  MAZDA_CHECKSUM = 19
+  VOLKSWAGEN_MQB_MEB_GEN2_CHECKSUM = 19
+  MAZDA_CHECKSUM = 20
 
 
 @dataclass
@@ -262,8 +263,8 @@ def get_checksum_state(dbc_name: str) -> ChecksumState | None:
     return ChecksumState(SignalType.HYUNDAI_CHECKSUM, hyundai_can_checksum, hyundai_setup_signal, ignore_checksum=True, ignore_counter=True)
   elif dbc_name.startswith("hyundai_canfd_generated"):
     return ChecksumState(SignalType.HKG_CAN_FD_CHECKSUM, hkg_can_fd_checksum)
-  elif dbc_name.startswith("vw_meb_2024"):
-    return ChecksumState(SignalType.VOLKSWAGEN_MQB_MEB_CHECKSUM, volkswagen_meb_alt_crc_checksum)
+  elif dbc_name.startswith(("vw_meb_2024", "vw_mqbevo_2024")):
+    return ChecksumState(SignalType.VOLKSWAGEN_MQB_MEB_GEN2_CHECKSUM, volkswagen_mqb_meb_gen2_checksum)
   elif dbc_name.startswith(("vw_mqb", "vw_mqbevo", "vw_meb")):
     return ChecksumState(SignalType.VOLKSWAGEN_MQB_MEB_CHECKSUM, volkswagen_mqb_meb_checksum)
   elif dbc_name.startswith("vw_mlb"):

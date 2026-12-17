@@ -48,11 +48,12 @@ static uint32_t volkswagen_pq_compute_checksum(const CANPacket_t *msg) {
 }
 
 static safety_config volkswagen_pq_init(uint16_t param) {
-  // Transmit of GRA_Neu is allowed on bus 0 and 2 to keep compatibility with gateway and camera integration
+  // Transmit GRA_Neu on bus 0, 1, or 2 for supported gateway and camera integrations.
   static const CanMsg VOLKSWAGEN_PQ_STOCK_TX_MSGS[] = {
     {MSG_HCA_1, 0, 5, .check_relay = true},
     {MSG_LDW_1, 0, 8, .check_relay = true},
     {MSG_GRA_NEU, 0, 4, .check_relay = false},
+    {MSG_GRA_NEU, 1, 4, .check_relay = false},
     {MSG_GRA_NEU, 2, 4, .check_relay = false},
   };
 
@@ -99,16 +100,16 @@ static void volkswagen_pq_rx_hook(const CANPacket_t *msg) {
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
-  if (safety_setup.volkswagen_longitudinal) {
-    if (msg_matches(msg, MSG_MOTOR_5, 0U)) {
-      // ACC main switch on is a prerequisite to enter controls, exit controls immediately on main switch off
-      // Signal: Motor_5.MO5_GRA_Hauptsch
-      safety.acc_main_on = GET_BIT(msg, 50U);
-      if (!safety.acc_main_on) {
-        exit_controls();
-      }
-    }
+  // MADS needs the physical ACC main-switch state even with stock longitudinal control.
+  if (msg_matches(msg, MSG_MOTOR_5, 0U)) {
+    safety.acc_main_on = GET_BIT(msg, 50U);
+  }
 
+  if (safety_setup.volkswagen_longitudinal && !safety.acc_main_on) {
+    exit_controls();
+  }
+
+  if (safety_setup.volkswagen_longitudinal) {
     if (msg_matches(msg, MSG_GRA_NEU, 0U)) {
       // If ACC main switch is on, enter controls on falling edge of Set or Resume
       // Signal: GRA_Neu.GRA_Neu_Setzen

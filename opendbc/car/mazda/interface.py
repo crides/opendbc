@@ -21,8 +21,8 @@ class CarInterface(CarInterfaceBase):
   CarController = CarController
   RadarInterface = RadarInterface
 
-  def __init__(self, CP, CP_SP):
-    CarInterfaceBase.__init__(self, CP, CP_SP)
+  def __init__(self, CP, CP_SP, CP_IC):
+    CarInterfaceBase.__init__(self, CP, CP_SP, CP_IC)
     # Radar teardown: the controller runs the radar session; carstate reads its outcome on the next update.
     self.CS.radar_session = self.CC.radar_session
 

@@ -36,7 +36,7 @@ import sys
 import pytest
 
 from opendbc.can import CANPacker
-from opendbc.car import DT_CTRL
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda.tests.teardown_golden.eps_sim import EpsModel
 from opendbc.car.mazda.interface import CarInterface
@@ -158,7 +158,7 @@ def run_scenario():
         kwargs.update(per_frame(i, cc))
       cc_kw, cc_sp_kw, cs_kw = split_inputs(kwargs)
       set_car_state(cs, **cs_kw)
-      actuators, sends = cc.update(car_control(**cc_kw), car_control_sp(**cc_sp_kw), cs, int(frame * DT_CTRL * 1e9))
+      actuators, sends = cc.update(car_control(**cc_kw), car_control_sp(**cc_sp_kw), structs.CarControlIC(), cs, int(frame * DT_CTRL * 1e9))
       yield {
         "frame": frame,
         "phase": name,
@@ -380,7 +380,7 @@ def stack_interface(candidate, alpha_long=False, car_fw=None, tja_button=False) 
   if tja_button:
     CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON
     CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
-  return CarInterface(CP, CP_SP)
+  return CarInterface(CP, CP_SP, structs.CarParamsIC())
 
 
 def carstate_record(ci, cs, cs_sp, safety) -> dict:
@@ -438,7 +438,7 @@ def run_stack(ci, phases, mads=False):
             fwd.append([addr, safety.safety_fwd_hook(bus, addr)])
         safety.safety_tick()
 
-        cs, cs_sp = ci.update([(t, msgs + loopback)])
+        cs, cs_sp, _ = ci.update([(t, msgs + loopback)])
         actuators, sends = ci.apply(car_control(**cc_kw), car_control_sp(**cc_sp_kw), t)
         allowed = [bool(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))) for addr, dat, bus in sends]
         loopback = [(addr, dat, bus + 192) for (addr, dat, bus), ok in zip(sends, allowed, strict=True) if not ok]

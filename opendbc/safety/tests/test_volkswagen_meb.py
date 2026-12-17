@@ -4,8 +4,8 @@ import unittest
 
 from opendbc.car.structs import CarParams
 from opendbc.car.volkswagen.values import VolkswagenSafetyFlags
-import opendbc.safety.tests.common as common
 from opendbc.sunnypilot.car.volkswagen.values_ext import VolkswagenSafetyFlagsSP
+import opendbc.safety.tests.common as common
 
 MAX_ACCEL = 2.0
 MIN_ACCEL = -3.5
@@ -21,14 +21,32 @@ ACC_AKTIV_REGELT = 3
 ACC_OVERRIDE = 4
 
 # MEB message IDs
-MSG_ACC_18     = 0x14D
+MSG_LH_EPS_03  = 0x9F
+MSG_AWV_03     = 0xDB
+MSG_ESC_51     = 0xFC
+MSG_Motor_51   = 0x10B
 MSG_GRA_ACC_01 = 0x12B
+MSG_QFK_01     = 0x13D
+MSG_ACC_18     = 0x14D
 MSG_KLR_01     = 0x25D
 MSG_TA_01      = 0x26B
 MSG_ACC_19     = 0x300
 MSG_HCA_03     = 0x303
 MSG_LDW_02     = 0x397
+MSG_MOTOR_14   = 0x3BE
+# sunnypilot: EA messages for AEB mitigation, MSG_MEB_ACC_01 alias for ACC_19
+MSG_EA_01      = 0x1A4
+MSG_EA_02      = 0x1F0
+MSG_MEB_ACC_01 = MSG_ACC_19
+MSG_MEB_AWV_01 = 0x16A954AD
+MSG_STRUKTUREN_01 = 0x24F
+MSG_DIAGNOSTIC = 0x700
+
+
 class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteeringSafetyTest):
+  STANDSTILL_THRESHOLD = 0
+  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_03, MSG_LDW_02, MSG_EA_02), 2: (MSG_KLR_01,)}
+
   MAX_CURVATURE = 29105
   MAX_CURVATURE_TEST = 0.195
   CURVATURE_TO_CAN = 149253.7313
@@ -142,6 +160,16 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
               "ACC_Anhalten": acc_anhalten}
     return self.packer.make_can_msg_safety("ACC_18", 0, values)
 
+  def _aeb_msg(self, active, counter=0):
+    values = {"AEB_Active": active, "COUNTER": counter}
+    return self.packer.make_can_msg_safety("AWV_03", 2, values)
+
+  def _lkas_button_msg(self, enabled):
+    return self.packer.make_can_msg_safety("SMLS_01", 0, {"FAS_Taster": enabled})
+
+  def _ignore_frequency_check_msgs(self):
+    return [self._lkas_button_msg(False)]
+
   def _tsk_status_msg(self, enable, main_switch=True):
     if main_switch:
       tsk_status = 3 if enable else 2
@@ -161,15 +189,6 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
     values = {"GRA_Abbrechen": cancel, "GRA_Tip_Setzen": _set, "GRA_Tip_Wiederaufnahme": resume,
               "GRA_Tip_Hoch": up, "GRA_Tip_Runter": down}
     return self.packer.make_can_msg_safety("GRA_ACC_01", bus, values)
-
-  def _lkas_button_msg(self, enabled):
-    return self.packer.make_can_msg_safety("SMLS_01", 0, {"FAS_Taster": enabled})
-
-  def _aeb_msg(self, active):
-    return self.packer.make_can_msg_safety("AWV_03", 2, {"AEB_Active": active})
-
-  def _ignore_frequency_check_msgs(self):
-    return [self._lkas_button_msg(False)]
 
   def test_curvature_measurements(self):
     self._rx(self._curvature_meas_msg(0.15))
@@ -193,12 +212,35 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
   def test_torque_driver_measurements(self):
     for t in (0, 100, -100, 250, -250):
       self._rx(self._torque_driver_msg(t))
+      self.assertGreaterEqual(self.safety.get_torque_driver_max(), t)
+      self.assertLessEqual(self.safety.get_torque_driver_min(), t)
+
+  def test_rx_hook(self):
+    # Verify checksum and counter enforcement for every checked MEB message.
+    for name in ("LH_EPS_03", "Motor_14", "GRA_ACC_01", "QFK_01", "ESP_21", "Motor_51", "ESC_51"):
+      with self.subTest(msg=name):
+        # an expected counter sequence is always accepted, and clears the wrong counter count
+        for _ in range(common.MAX_WRONG_COUNTERS + 1):
+          self.assertTrue(self._rx(self.packer.make_can_msg_safety(name, 0, {})))
+
+        # mess with the checksum to make it fail, it's the first byte of every MEB message
+        msg = self.packer.make_can_msg_safety(name, 0, {})
+        msg[0].data[0] ^= 0xFF
+        self.assertFalse(self._rx(msg))
+
+        # a stuck counter fails as well, its checksum is still correct
+        msg[0].data[0] ^= 0xFF
+        for i in range(common.MAX_WRONG_COUNTERS):
+          should_rx = i < common.MAX_WRONG_COUNTERS - 1
+          self.assertEqual(should_rx, self._rx(msg))
 
   def test_main_switch_off_disables_controls(self):
     for tsk_status in range(8):
       self.safety.set_controls_allowed(True)
       self._rx(self.packer.make_can_msg_safety("Motor_51", 0, {"TSK_Status": tsk_status}))
-      self.assertEqual(tsk_status in (2, 3, 4, 5), self.safety.get_controls_allowed())
+      self.assertEqual(tsk_status in (2, 3, 4, 5), self.safety.get_acc_main_on())
+      long_control = bool(self.SAFETY_PARAM & VolkswagenSafetyFlags.LONG_CONTROL)
+      self.assertEqual(tsk_status in (3, 4, 5) or (tsk_status == 2 and long_control), self.safety.get_controls_allowed())
 
   def test_rx_hook_speed_mismatch(self):
     for speed in np.arange(0, 40, 0.5):
@@ -213,7 +255,7 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
         self.assertEqual(self.safety.get_controls_allowed(), within_delta)
 
   def test_curvature_violation(self):
-    # if violation occurs, desired_curvature_last resets to 0
+    # MEB and MQB Evo reset the reference to measured curvature on violations.
     meas = self.MAX_CURVATURE_TEST / 4
     self.safety.set_controls_allowed(True)
     self._reset_curvature_measurement(meas)
@@ -222,8 +264,7 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
     # cause a violation by sending a command far from prev=0
     self.assertFalse(self._tx(self._curvature_cmd_msg(self.MAX_CURVATURE_TEST, steer_req=True, power=50)))
 
-    # prev resets to 0 on violation
-    self.assertEqual(0, self.safety.get_desired_curvature_last())
+    self.assertEqual(self.safety.get_curvature_meas_min(), self.safety.get_desired_curvature_last())
 
   def test_curvature_cmd_when_not_steering(self):
     # Tests that only a zero curvature is allowed while the steer
@@ -241,15 +282,17 @@ class TestVolkswagenMebSafetyBase(common.CarSafetyTest, common.CurvatureSteering
             # controls_allowed is checked if actuation bit is 1, else the curvature must be zero (inactive)
             should_tx = controls_allowed if steer_req else round(curvature_cmd * self.CURVATURE_TO_CAN) == 0
             self.assertEqual(should_tx, self._tx(self._curvature_cmd_msg(curvature_cmd, steer_req=steer_req, power=50 if steer_req else 0)))
+
+
 class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
   DBC = "vw_meb_generated"
   SAFETY_MODEL = CarParams.SafetyModel.volkswagenMeb
+  # sunnypilot: MEB stock ACC is signalled by the SP param, as by the interface
   _safety_param_sp = VolkswagenSafetyFlagsSP.MEB_STOCK_ACC
 
   TX_MSGS = [[MSG_HCA_03, 0], [MSG_LDW_02, 0], [MSG_GRA_ACC_01, 0], [MSG_GRA_ACC_01, 2],
-             [MSG_KLR_01, 0], [MSG_KLR_01, 2]]
-  FWD_BLACKLISTED_ADDRS = {0: [MSG_KLR_01], 2: [MSG_HCA_03, MSG_LDW_02]}
-  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_03, MSG_LDW_02), 2: (MSG_KLR_01,)}
+             [MSG_EA_01, 0], [MSG_EA_02, 0], [MSG_KLR_01, 0], [MSG_KLR_01, 2]]
+  FWD_BLACKLISTED_ADDRS = {0: [MSG_KLR_01], 2: [MSG_HCA_03, MSG_LDW_02, MSG_EA_02]}
 
   def test_spam_cancel_safety_check(self):
     # cancel alone at any time, the set speed buttons (ICBM) only while engaged
@@ -264,13 +307,6 @@ class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
       for button in buttons:
         self.assertTrue(self._tx(self._button_msg(bus=bus, **button)), button)
 
-  def test_main_switch_off_disables_controls(self):
-    # stock ACC: controls follow TSK engaged, and main off exits them as well
-    for tsk_status in range(8):
-      self.safety.set_controls_allowed(True)
-      self._rx(self.packer.make_can_msg_safety("Motor_51", 0, {"TSK_Status": tsk_status}))
-      self.assertEqual(tsk_status in (3, 4, 5), self.safety.get_controls_allowed())
-
   def test_set_resume_do_not_engage(self):
     # stock ACC engages from TSK_Status only
     self._rx(self._tsk_status_msg(False, main_switch=True))
@@ -282,22 +318,68 @@ class TestVolkswagenMebStockSafety(TestVolkswagenMebSafetyBase):
 
 class TestVolkswagenMebGen2StockSafety(TestVolkswagenMebStockSafety):
   DBC = "vw_meb_2024_generated"
-  SAFETY_PARAM = VolkswagenSafetyFlags.MEB_ALT_CRC
+  SAFETY_PARAM = VolkswagenSafetyFlags.ALT_CRC_VARIANT_1
 
 
-class TestVolkswagenMebSafety(TestVolkswagenMebSafetyBase):
+# sunnypilot: MQBevo shares the MEB safety hooks (alias)
+class TestVolkswagenMqbEvoStockSafety(TestVolkswagenMebStockSafety):
+  DBC = "vw_mqbevo_generated"
+  SAFETY_MODEL = CarParams.SafetyModel.volkswagenMqbEvo
+
+
+class TestVolkswagenMqbEvoGen2StockSafety(TestVolkswagenMqbEvoStockSafety):
+  DBC = "vw_mqbevo_2024_generated"
+  SAFETY_PARAM = VolkswagenSafetyFlags.ALT_CRC_VARIANT_1
+
+
+class TestVolkswagenMebLongSafety(TestVolkswagenMebSafetyBase):
   DBC = "vw_meb_generated"
   SAFETY_MODEL = CarParams.SafetyModel.volkswagenMeb
+  SAFETY_PARAM = VolkswagenSafetyFlags.LONG_CONTROL
 
-  TX_MSGS = [[MSG_HCA_03, 0], [MSG_LDW_02, 0], [MSG_ACC_19, 0], [MSG_ACC_18, 0],
-             [MSG_TA_01, 0], [MSG_KLR_01, 0], [MSG_KLR_01, 2]]
+  TX_MSGS = [[MSG_HCA_03, 0], [MSG_LDW_02, 0],
+             [MSG_MEB_ACC_01, 0], [MSG_ACC_18, 0], [MSG_TA_01, 0],
+             [MSG_EA_01, 0], [MSG_EA_02, 0], [MSG_KLR_01, 0], [MSG_KLR_01, 2]]
   FWD_BLACKLISTED_ADDRS = {0: [MSG_KLR_01],
-                           2: [MSG_HCA_03, MSG_LDW_02, MSG_ACC_19, MSG_ACC_18, MSG_TA_01]}
-  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_03, MSG_LDW_02, MSG_ACC_19, MSG_ACC_18, MSG_TA_01),
+                           2: [MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_MEB_ACC_01, MSG_ACC_18, MSG_TA_01]}
+  RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_03, MSG_LDW_02, MSG_EA_02, MSG_TA_01, MSG_MEB_ACC_01, MSG_ACC_18),
                              2: (MSG_KLR_01,)}
 
   ACCEL_OVERRIDE = 0
   INACTIVE_ACCEL = 3.01
+
+  def _ignore_frequency_check_msgs(self):
+    return [self._lkas_button_msg(False), self._aeb_msg(False)]
+
+  def test_stock_aeb_blocks_accel(self):
+    self.safety.set_controls_allowed(True)
+    for aeb in (True, False):
+      self._rx(self._aeb_msg(aeb))
+      self.assertEqual(not aeb, self._tx(self._accel_msg(0.5)))
+      self.assertEqual(not aeb, self._tx(self._accel_msg(-1.0)))
+      self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_ACCEL)))
+
+  def test_radar_1hz_rx_check(self):
+    checked_messages = ("LH_EPS_03", "Motor_14", "GRA_ACC_01", "QFK_01", "ESP_21", "Motor_51", "ESC_51")
+    for name in checked_messages:
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety(name, 0, {})))
+    self.assertTrue(self._rx(self._aeb_msg(False)))
+    self.assertTrue(self._rx(self._lkas_button_msg(False)))
+
+    # AWV_03 is a 1 Hz safety message: it must not fail the generic 10 Hz minimum.
+    self.safety.set_timer(1_000_000)
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.safety_config_valid())
+
+    # The frequency exception must not disable the timeout for missing AWV_03.
+    self.safety.set_timer(11_000_001)
+    for name in checked_messages:
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety(name, 0, {})))
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_tick()
+    self.assertFalse(self.safety.get_controls_allowed())
 
   # stock cruise controls are entirely bypassed under openpilot longitudinal control
   def test_disable_control_allowed_from_cruise(self):
@@ -356,26 +438,44 @@ class TestVolkswagenMebSafety(TestVolkswagenMebSafetyBase):
         self.safety.set_controls_allowed(controls_allowed)
         self.assertEqual(send, self._tx(self._accel_msg(accel)), (controls_allowed, accel))
 
-  def _ignore_frequency_check_msgs(self):
-    return [self._lkas_button_msg(False), self._aeb_msg(False)]
+  def test_accel_override(self):
+    for gas_pressed in (False, True):
+      self.safety.set_controls_allowed(True)
+      self.safety.set_gas_pressed_prev(gas_pressed)
+      self.assertTrue(self._tx(self._accel_msg(self.ACCEL_OVERRIDE)))
+      self.assertEqual(not gas_pressed, self._tx(self._accel_msg(MAX_ACCEL)))
 
-  def test_stock_aeb_blocks_accel(self):
-    self.safety.set_controls_allowed(True)
-    for aeb in (True, False):
-      self._rx(self._aeb_msg(aeb))
-      self.assertEqual(not aeb, self._tx(self._accel_msg(0.5)))
-      self.assertEqual(not aeb, self._tx(self._accel_msg(-1.0)))
+      self.safety.set_controls_allowed(False)
+      self.assertFalse(self._tx(self._accel_msg(self.ACCEL_OVERRIDE)))
       self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_ACCEL)))
 
-  def test_accel_override_with_gas(self):
+  def test_stock_aeb_blocks_longitudinal(self):
     self.safety.set_controls_allowed(True)
-    self.safety.set_gas_pressed_prev(True)
-    self.assertTrue(self._tx(self._accel_msg(self.ACCEL_OVERRIDE)))
+    self.assertTrue(self._rx(self._aeb_msg(False, counter=0)))
+    self.assertTrue(self._tx(self._accel_msg(MAX_ACCEL)))
+
+    self.assertTrue(self._rx(self._aeb_msg(True, counter=1)))
+    self.assertTrue(self.safety.safety_a.state.volkswagen_stock_aeb)
+    self.assertTrue(self.safety.safety_b.state.volkswagen_stock_aeb)
     self.assertFalse(self._tx(self._accel_msg(MAX_ACCEL)))
+    self.assertFalse(self._tx(self._accel_msg(self.ACCEL_OVERRIDE)))
+    self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_ACCEL)))
+
+  def test_camera_harness_keeps_radar_replacements_scoped(self):
+    replacements = ((MSG_AWV_03, 48), (MSG_MEB_AWV_01, 8), (MSG_STRUKTUREN_01, 64))
+    for address, length in replacements:
+      self.assertFalse(self._tx(common.make_msg(0, address, length)))
+    self.assertTrue(self.safety.get_rx_check_ignore_frequency(MSG_AWV_03, 2))
+
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | VolkswagenSafetyFlags.DISABLE_RADAR)
+    self.assertFalse(self.safety.get_rx_check_ignore_frequency(MSG_AWV_03, 2))
+    for address, length in replacements:
+      self.assertTrue(self._tx(common.make_msg(0, address, length)))
+      self.assertFalse(self._tx(common.make_msg(2, address, length)))
+    self.assertTrue(self._tx(common.make_msg(0, MSG_DIAGNOSTIC, dat=bytes.fromhex("02 3E 80 00 00 00 00 00"))))
+    self.assertFalse(self._tx(common.make_msg(0, MSG_DIAGNOSTIC)))
 
   def test_hold_type_safety_check(self):
-    # PARKEN engages the EPB and HALTEN holds the car, both with ACC disengaged. KEINE_ANFORDERUNG and
-    # LOESEN_UEBER_RAMPE stay unconditional, the disengage ramp sends the latter once disallowed
     for controls_allowed in (True, False):
       for hold_type in range(8):
         self.safety.set_controls_allowed(controls_allowed)
@@ -384,7 +484,6 @@ class TestVolkswagenMebSafety(TestVolkswagenMebSafetyBase):
         self.assertEqual(send, self._tx(self._accel_msg(self.INACTIVE_ACCEL, hold_type=hold_type)))
 
   def test_drive_off_and_hold_request_safety_check(self):
-    # ACC_Anfahren and ACC_Anhalten carry the same drive off and hold requests as the hold type
     for controls_allowed in (True, False):
       for acc_anfahren in (0, 1):
         for acc_anhalten in (0, 1):
@@ -394,17 +493,27 @@ class TestVolkswagenMebSafety(TestVolkswagenMebSafetyBase):
                                                           acc_anhalten=acc_anhalten)))
 
   def test_acc_status_safety_check(self):
-    # claiming ACC_AKTIV_REGELT or ACC_OVERRIDE is what makes the drivetrain act on our requests.
-    # standby, off and the fault state stay available for the HUD with controls disallowed
     for controls_allowed in (True, False):
       for acc_status in range(8):
         self.safety.set_controls_allowed(controls_allowed)
         send = controls_allowed or acc_status not in (ACC_AKTIV_REGELT, ACC_OVERRIDE)
         self.assertEqual(send, self._tx(self._accel_msg(self.INACTIVE_ACCEL, acc_status=acc_status)))
-class TestVolkswagenMebGen2Safety(TestVolkswagenMebSafety):
-  DBC = "vw_meb_2024_generated"
 
-  SAFETY_PARAM = VolkswagenSafetyFlags.MEB_ALT_CRC
+
+class TestVolkswagenMebGen2LongSafety(TestVolkswagenMebLongSafety):
+  DBC = "vw_meb_2024_generated"
+  SAFETY_PARAM = VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.ALT_CRC_VARIANT_1
+
+
+# sunnypilot: MQBevo Long variant
+class TestVolkswagenMqbEvoLongSafety(TestVolkswagenMebLongSafety):
+  DBC = "vw_mqbevo_generated"
+  SAFETY_MODEL = CarParams.SafetyModel.volkswagenMqbEvo
+
+
+class TestVolkswagenMqbEvoGen2LongSafety(TestVolkswagenMqbEvoLongSafety):
+  DBC = "vw_mqbevo_2024_generated"
+  SAFETY_PARAM = VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.ALT_CRC_VARIANT_1
 
 
 class TestVolkswagenMebIgnition(common.CanIgnitionSafetyTest):

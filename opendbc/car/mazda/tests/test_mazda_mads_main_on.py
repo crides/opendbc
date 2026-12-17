@@ -31,7 +31,7 @@ class StandbyRig:
       self.pk.make_can_msg('CRZ_CTRL', 0, {'CRZ_AVAILABLE': available, 'CRZ_ACTIVE': cruise}),
     ]
     self.frame += 1
-    cs, _ = self.ci.update([(self.frame * 10_000_000, frames)])
+    cs, _, _ = self.ci.update([(self.frame * 10_000_000, frames)])
     return cs
 
   def settle(self, **kwargs):
@@ -61,12 +61,12 @@ def test_feedback_reaches_carstate_through_controller():
   rig = StandbyRig()
   rig.step()
   rig.cc_sp.mads.enabled = True
-  rig.ci.apply(rig.cc.as_reader(), rig.cc_sp, 10_000_000)
+  rig.ci.apply(rig.cc.as_reader(), rig.cc_sp, structs.CarControlIC(), 10_000_000)
   assert rig.ci.CS.mads_available
   assert rig.ci.CS.mads_enabled
   assert rig.ci.CS.mads_feedback_age == 0
   rig.cc_sp.mads.enabled = False
-  rig.ci.apply(rig.cc.as_reader(), rig.cc_sp, 20_000_000)
+  rig.ci.apply(rig.cc.as_reader(), rig.cc_sp, structs.CarControlIC(), 20_000_000)
   assert not rig.ci.CS.mads_enabled
 
 

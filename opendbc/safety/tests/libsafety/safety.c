@@ -253,6 +253,10 @@ int get_angle_meas_max(void){
   return safety.angle_meas.max;
 }
 
+void set_desired_steer_power_last(int power){
+  SAFETY_SET(curvature_state.steer_power_last, power);
+}
+
 void set_desired_curvature_last(int t){
   SAFETY_SET(curvature_state.desired_last, t);
 }

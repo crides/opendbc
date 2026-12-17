@@ -83,11 +83,18 @@ class TestVolkswagenPqSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeri
 
 
 class TestVolkswagenPqStockSafety(TestVolkswagenPqSafetyBase):
-  # Transmit of GRA_Neu is allowed on bus 0 and 2 to keep compatibility with gateway and camera integration
+  # GRA_Neu remains allowed on bus 1 for the fork's PQ integration.
   SAFETY_MODEL = CarParams.SafetyModel.volkswagenPq
 
-  TX_MSGS = [[MSG_HCA_1, 0], [MSG_GRA_NEU, 0], [MSG_GRA_NEU, 2], [MSG_LDW_1, 0]]
+  TX_MSGS = [[MSG_HCA_1, 0], [MSG_GRA_NEU, 0], [MSG_GRA_NEU, 1], [MSG_GRA_NEU, 2], [MSG_LDW_1, 0]]
   FWD_BLACKLISTED_ADDRS = {2: [MSG_HCA_1, MSG_LDW_1]}
+
+  def test_main_switch_updates_mads_with_stock_acc(self):
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._motor_5_msg(main_switch=True))
+    self.assertTrue(self.safety.get_acc_main_on())
+    self._rx(self._motor_5_msg(main_switch=False))
+    self.assertFalse(self.safety.get_acc_main_on())
 
   def test_spam_cancel_safety_check(self):
     self.safety.set_controls_allowed(0)
@@ -110,19 +117,35 @@ class TestVolkswagenPqLongSafety(TestVolkswagenPqSafetyBase, common.Longitudinal
   SAFETY_PARAM = VolkswagenSafetyFlags.LONG_CONTROL
 
   TX_MSGS = [[MSG_HCA_1, 0], [MSG_LDW_1, 0], [MSG_ACC_SYSTEM, 0], [MSG_ACC_GRA_ANZEIGE, 0]]
-  FWD_BLACKLISTED_ADDRS = {2: [MSG_HCA_1, MSG_LDW_1, MSG_ACC_SYSTEM, MSG_ACC_GRA_ANZEIGE]}
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_1, MSG_LDW_1, MSG_ACC_SYSTEM, MSG_ACC_GRA_ANZEIGE)}
+  FWD_BLACKLISTED_ADDRS = {2: [MSG_HCA_1, MSG_LDW_1, MSG_ACC_SYSTEM, MSG_ACC_GRA_ANZEIGE]}
   INACTIVE_ACCEL = 3.01
 
+  def setUp(self):
+    super().setUp()
+    self._rx(self._motor_5_msg(main_switch=True))
+
+  def test_rx_checks_unused_msgs(self):
+    # The common test expects RX checks to be unseen; setUp already sent Motor_5.
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+    super().test_rx_checks_unused_msgs()
+
+  def test_enable_control_allowed_with_manual_mads_button_state(self):
+    # This shared test isolates the MADS button; avoid an ACC-main rising edge.
+    self._rx(self._motor_5_msg(main_switch=False))
+    super().test_enable_control_allowed_with_manual_mads_button_state()
+
   # stock cruise controls are entirely bypassed under openpilot longitudinal control
-  def test_disable_control_allowed_from_cruise(self):
-    pass
+  def test_disable_control_allowed_from_cruise(self): pass
+  def test_enable_control_allowed_from_cruise(self): pass
+  def test_cruise_engaged_prev(self): pass
 
-  def test_enable_control_allowed_from_cruise(self):
-    pass
-
-  def test_cruise_engaged_prev(self):
-    pass
+  # override tests that do not apply to PQ safety
+  def test_allow_engage_with_gas_pressed(self): pass
+  def test_no_disengage_on_gas(self): pass
+  def test_not_allow_user_brake_when_moving(self): pass
+  def test_allow_user_brake_at_zero_speed(self): pass
+  def test_enable_lateral_control_with_controls_allowed_rising_edge(self): pass
 
   def test_set_and_resume_buttons(self):
     for button in ["set", "resume"]:

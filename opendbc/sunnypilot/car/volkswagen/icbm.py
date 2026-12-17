@@ -9,9 +9,10 @@ import math
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.volkswagen import mebcan, pqcan
 from opendbc.car.volkswagen.values import CAR, CarControllerParams, VolkswagenFlags
 from opendbc.sunnypilot.car.intelligent_cruise_button_management_interface_base import IntelligentCruiseButtonManagementInterfaceBase
-from opendbc.sunnypilot.car.volkswagen import mlbcan_ext, mqbcan_ext, pqcan_ext
+from opendbc.sunnypilot.car.volkswagen import mlbcan_ext, mqbcan_ext
 
 ButtonType = structs.CarState.ButtonEvent.Type
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
@@ -44,12 +45,14 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
 
+    # The fork already supports these platforms with one SET/RES frame per fresh stock counter.
+    # Preserve their established bus, button semantics and timing instead of using the upstream burst.
+    self.legacy_can = None
     if CP.flags & VolkswagenFlags.PQ:
-      self.can_ext = pqcan_ext
-    elif CP.flags & VolkswagenFlags.MLB:
-      self.can_ext = mlbcan_ext
-    else:
-      self.can_ext = mqbcan_ext
+      self.legacy_can = pqcan
+    elif CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
+      self.legacy_can = mebcan
+    self.can_ext = mlbcan_ext if CP.flags & VolkswagenFlags.MLB else mqbcan_ext
 
     self.button_signals = {b.event_type: b.can_msg for b in CarControllerParams(CP).BUTTONS}
     self.coarse_step_car = CP.carFingerprint in COARSE_STEP_CARS
@@ -75,11 +78,23 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
     self.frame = frame
 
     stock_button = CC.cruiseControl.cancel or CC.cruiseControl.resume
-    if gra_send_ready or stock_button or self.ICBM.sendButton != self.request:
+    if stock_button or not CS.out.cruiseState.enabled:
       self.frames_left = 0
+      return can_sends
 
     cooldown_done = (self.frame - self.last_button_frame) * DT_CTRL > COOLDOWN_TIME
-    if self.frames_left == 0 and gra_send_ready and not stock_button and self.ICBM.sendButton != SendButtonState.none and cooldown_done:
+    if self.legacy_can is not None:
+      up = self.ICBM.sendButton == SendButtonState.increase
+      down = self.ICBM.sendButton == SendButtonState.decrease
+      if gra_send_ready and cooldown_done and (up or down):
+        can_sends.append(self.legacy_can.create_acc_buttons_control(packer, CAN, CS.gra_stock_values, up=up, down=down))
+        self.last_button_frame = self.frame
+      return can_sends
+
+    if gra_send_ready or self.ICBM.sendButton != self.request:
+      self.frames_left = 0
+
+    if self.frames_left == 0 and gra_send_ready and self.ICBM.sendButton != SendButtonState.none and cooldown_done:
       self.request = self.ICBM.sendButton
       self.button = self.choose_button(CS, self.ICBM.vTarget)
       self.counter = CS.gra_stock_values["COUNTER"]

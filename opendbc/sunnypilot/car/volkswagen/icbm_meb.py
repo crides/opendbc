@@ -39,8 +39,10 @@ class MebIntelligentCruiseButtonManagement(IntelligentCruiseButtonManagementInte
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
     self.tap_period = 1. / get_actuation_profile(CP.brand).tap_rate_hz
-    # GRA_ACC_01's driver buttons: a forged frame would hide the driver's own press
-    self.gra_buttons = [b for b in CarControllerParams(CP).BUTTONS if b.can_addr == "GRA_ACC_01"]
+    # GRA_ACC_01's driver buttons: a forged frame would hide the driver's own press. Which of the
+    # two cancel lists is the car's depends on its main button (GRA_Typ_Hauptschalter); the carstate
+    # publishes the live pick as gra_driver_buttons, this latched-hardware list is the fallback.
+    self.gra_buttons = [b for b in CarControllerParams(CP).BUTTONS_ALT if b.can_addr == "GRA_ACC_01"]
 
   def update_icbm(self, CC_SP, CS, packer, frame, bus, gra_frame_free: bool) -> list[CanData]:
     """gra_frame_free: a GRA_ACC_01 frame is due and the stock cancel or resume doesn't own it."""
@@ -51,7 +53,8 @@ class MebIntelligentCruiseButtonManagement(IntelligentCruiseButtonManagementInte
 
     if self.ICBM.sendButton == SendButtonState.none or not gra_frame_free or not CS.out.cruiseState.enabled:
       return can_sends
-    if any(CS.gra_stock_values[b.can_msg] in b.values for b in self.gra_buttons):
+    driver_buttons = getattr(CS, "gra_driver_buttons", None) or self.gra_buttons
+    if any(CS.gra_stock_values[b.can_msg] in b.values for b in driver_buttons):
       return can_sends
 
     if (self.frame - self.last_button_frame) * DT_CTRL >= self.tap_period:

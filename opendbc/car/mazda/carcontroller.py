@@ -61,8 +61,8 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterface, MadsCarController):
-  def __init__(self, dbc_names, CP, CP_SP):
-    CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
+  def __init__(self, dbc_names, CP, CP_SP, CP_IC):
+    CarControllerBase.__init__(self, dbc_names, CP, CP_SP, CP_IC)
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
     MadsCarController.__init__(self)
     self.params = CarControllerParams(CP)
@@ -95,7 +95,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request.
     self.angle_sender = AngleSender() if CP.flags & MazdaFlags.ANGLE_EPS else None
 
-  def update(self, CC, CC_SP, CS, now_nanos):
+  def update(self, CC, CC_SP, CC_IC, CS, now_nanos):
     CS.update_mads_feedback(CC, CC_SP)
     can_sends = []
 

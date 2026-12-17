@@ -1,9 +1,13 @@
+from collections import deque
+
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.volkswagen.values import DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
-                                                      CarControllerParams, VolkswagenFlags
+                                                      CarControllerParams, VolkswagenFlags, RADAR_DISABLE_STATE
+from opendbc.car.volkswagen.speed_limit_manager import SpeedLimitManager
+from opendbc.sunnypilot.car.volkswagen.mads import MadsCarState
 
 from opendbc.sunnypilot.car.volkswagen.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.volkswagen.mads import MadsCarState
@@ -12,22 +16,31 @@ ButtonType = structs.CarState.ButtonEvent.Type
 
 
 class CarState(CarStateBase, MadsCarState, CarStateExt):
-  def __init__(self, CP, CP_SP):
-    super().__init__(CP, CP_SP)
+  def __init__(self, CP, CP_SP, CP_IC):
+    super().__init__(CP, CP_SP, CP_IC)
     MadsCarState.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)
     self.frame = 0
     self.eps_init_complete = False
-    self.tsk_recovery_timer = 0
+    self.cruise_recovery_timer = 0
     self.CCP = CarControllerParams(CP)
     self.button_states = {button.event_type: False for button in self.CCP.BUTTONS}
     self.esp_hold_confirmation = False
     self.esp_standstill = False
     self.upscale_lead_car_signal = False
     self.eps_stock_values = False
+    self.curvature = 0.
+    self.enable_predicative_speed_limit = False
+    self.enable_pred_react_to_speed_limits = False
+    self.enable_pred_react_to_curves = False
+    self.speed_limit_mgr = SpeedLimitManager(CP, speed_limit_max_kph=120, predicative=False, predicative_speed_limit=False, predicative_curve=False)
+    self.speed_limit_predicative_type = 0
+    self.force_rhd_for_bsm = False
     self.acc_type = 0
+    self.hca_status_last = None
+    self.hca_status_fluct_counter = 0
+    self.hca_status_fluctuation_frames = deque()
     self.travel_assist_available = False
-    self.curvature_meas = 0.
     self.is_metric = False
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
@@ -52,27 +65,28 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     return button_events
 
-  def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
+  def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     pt_cp = can_parsers[Bus.pt]
     cam_cp = can_parsers[Bus.cam]
     ext_cp = pt_cp if self.CP.networkLocation == NetworkLocation.fwdCamera else cam_cp
     alt_cp = can_parsers[Bus.alt]
 
     if self.CP.flags & VolkswagenFlags.PQ:
-      return self.update_pq(pt_cp, cam_cp, ext_cp)
-    elif self.CP.flags & VolkswagenFlags.MLB:
-      return self.update_mlb(pt_cp, cam_cp, ext_cp, alt_cp)
-    elif self.CP.flags & VolkswagenFlags.MEB:
-      ret, ret_sp = self.update_meb(pt_cp, cam_cp, ext_cp)
+      return self.update_pq(pt_cp, cam_cp, alt_cp, ext_cp)
+    elif self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
+      ret, ret_sp, ret_ic = self.update_meb(pt_cp, cam_cp, alt_cp, ext_cp)
       MadsCarState.update_mads(self, ret, pt_cp)
       CarStateExt.update_ext(self, ret, ret_sp, cam_cp, ext_cp)
-      return ret, ret_sp
+      return ret, ret_sp, ret_ic
+    elif self.CP.flags & VolkswagenFlags.MLB:
+      return self.update_mlb(pt_cp, cam_cp, ext_cp, alt_cp)
     else:
       return self.update_mqb(pt_cp, cam_cp, ext_cp)
 
   def update_mqb(self, pt_cp, cam_cp, ext_cp) -> structs.CarState:
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
+    ret_ic = structs.CarStateIC()
 
     if self.CP.transmissionType == TransmissionType.direct:
       ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Motor_EV_01"]["MO_Waehlpos"], None))
@@ -133,7 +147,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.vEgoCluster = pt_cp.vl["Kombi_01"]["KBI_angez_Geschw"] * CV.KPH_TO_MS
     self.is_metric = not pt_cp.vl["Kombi_01"]["KBI_MFA_v_Einheit_01"]
 
-    self.parse_mlb_mqb_steering_state(ret, pt_cp)
+    self.parse_mlb_mqb_steering_state(ret, ret_ic, pt_cp)
 
     ret.gasPressed = pt_cp.vl["Motor_20"]["MO_Fahrpedalrohwert_01"] > 0
     ret.espActive = bool(pt_cp.vl["ESP_21"]["ESP_Eingriff"])
@@ -155,11 +169,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.lowSpeedAlert = self.update_low_speed_alert(ret.vEgo)
 
     self.frame += 1
-    return ret, ret_sp
+    return ret, ret_sp, ret_ic
 
-  def update_pq(self, pt_cp, cam_cp, ext_cp) -> tuple[structs.CarState, structs.CarStateSP]:
+  def update_pq(self, pt_cp, cam_cp, alt_cp, ext_cp) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
+    ret_ic = structs.CarStateIC()
 
     # vEgo obtained from Bremse_1 vehicle speed rather than Bremse_3 wheel speeds because Bremse_3 isn't present on NSF
     ret.vEgoRaw = pt_cp.vl["Bremse_1"]["BR1_Rad_kmh"] * CV.KPH_TO_MS
@@ -167,12 +182,15 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.standstill = ret.vEgoRaw == 0
 
     # Update EPS position and state info. For signed values, VW sends the sign in a separate signal.
+    #ret.steeringAngleOffsetDeg = alt_cp.vl["Lenkhilfe_1"]["Lenkwinkel_Offset"] # no VZ known, only suited for my car right now!!!!!!!!!!!!
+    #steeringAngleDeg = pt_cp.vl["Lenkhilfe_3"]["LH3_BLW"] * (1, -1)[int(pt_cp.vl["Lenkhilfe_3"]["LH3_BLWSign"])]
+    #ret.steeringAngleDeg = steeringAngleDeg - ret.steeringAngleOffsetDeg
     ret.steeringAngleDeg = pt_cp.vl["Lenkhilfe_3"]["LH3_BLW"] * (1, -1)[int(pt_cp.vl["Lenkhilfe_3"]["LH3_BLWSign"])]
     ret.steeringRateDeg = pt_cp.vl["Lenkwinkel_1"]["LW1_Lenk_Gesch"] * (1, -1)[int(pt_cp.vl["Lenkwinkel_1"]["LW1_Gesch_Sign"])]
     ret.steeringTorque = pt_cp.vl["Lenkhilfe_3"]["LH3_LM"] * (1, -1)[int(pt_cp.vl["Lenkhilfe_3"]["LH3_LMSign"])]
     ret.steeringPressed = abs(ret.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE
     hca_status = self.CCP.hca_status_values.get(pt_cp.vl["Lenkhilfe_2"]["LH2_Sta_HCA"])
-    ret.steerFaultTemporary, ret.steerFaultPermanent = self.update_hca_state(hca_status)
+    ret.steerFaultTemporary, ret.steerFaultPermanent, ret_ic.steerFaultWarning = self.update_hca_state(hca_status)
 
     # Update gas, brakes, and gearshift.
     ret.gasPressed = pt_cp.vl["Motor_3"]["MO3_Pedalwert"] > 0
@@ -224,13 +242,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.cruiseState.available = bool(pt_cp.vl["Motor_5"]["MO5_GRA_Hauptsch"])
     ret.cruiseState.enabled = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] in (1, 2)
     if self.CP.pcmCruise:
-      ret.accFaulted = ext_cp.vl["ACC_GRA_Anzeige"]["ACA_StaACC"] in (6, 7)
+      ret.accFaulted = alt_cp.vl["ACC_GRA_Anzeige"]["ACA_StaACC"] in (6, 7)
     else:
       ret.accFaulted = pt_cp.vl["Motor_2"]["MO2_Sta_GRA"] == 3
 
     # Update ACC setpoint. When the setpoint reads as 255, the driver has not
     # yet established an ACC setpoint, so treat it as zero.
-    ret.cruiseState.speed = ext_cp.vl["ACC_GRA_Anzeige"]["ACA_V_Wunsch"] * CV.KPH_TO_MS
+    ret.cruiseState.speed = alt_cp.vl["ACC_GRA_Anzeige"]["ACA_V_Wunsch"] * CV.KPH_TO_MS
     if ret.cruiseState.speed > 70:  # 255 kph in m/s == no current setpoint
       ret.cruiseState.speed = 0
 
@@ -246,101 +264,222 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.lowSpeedAlert = self.update_low_speed_alert(ret.vEgo)
 
     self.frame += 1
-    return ret, ret_sp
+    return ret, ret_sp, ret_ic
 
-  def update_meb(self, pt_cp, cam_cp, ext_cp) -> tuple[structs.CarState, structs.CarStateSP]:
+  def update_meb(self, pt_cp, cam_cp, alt_cp, ext_cp) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
-
+    ret_ic = structs.CarStateIC()
+    
+    # Update vehicle speed and acceleration from ABS wheel speeds.
     self.parse_wheel_speeds(ret,
       pt_cp.vl["ESC_51"]["VL_Radgeschw"],
       pt_cp.vl["ESC_51"]["VR_Radgeschw"],
       pt_cp.vl["ESC_51"]["HL_Radgeschw"],
       pt_cp.vl["ESC_51"]["HR_Radgeschw"],
     )
+
+    if self.CP.flags & VolkswagenFlags.KOMBI_PRESENT:
+      ret.vEgoCluster = pt_cp.vl["Kombi_01"]["KBI_angez_Geschw"] * CV.KPH_TO_MS
     ret.standstill = ret.vEgoRaw == 0
 
     # Update EPS position and state info. For signed values, VW sends the sign in a separate signal.
+    # LWI_01, MEP_EPS_01 steering angle differs from real steering angle (dynamic steering)
     ret.steeringAngleDeg = pt_cp.vl["LWI_01"]["LWI_Lenkradwinkel"] * (1, -1)[int(pt_cp.vl["LWI_01"]["LWI_VZ_Lenkradwinkel"])]
-    ret.steeringRateDeg = pt_cp.vl["LWI_01"]["LWI_Lenkradw_Geschw"] * (1, -1)[int(pt_cp.vl["LWI_01"]["LWI_VZ_Lenkradw_Geschw"])]
-    ret.steeringTorque = pt_cp.vl["LH_EPS_03"]["EPS_Lenkmoment"] * (1, -1)[int(pt_cp.vl["LH_EPS_03"]["EPS_VZ_Lenkmoment"])]
-    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE, 5)
-    self.curvature_meas = -pt_cp.vl["QFK_01"]["Curvature"] * (1, -1)[int(pt_cp.vl["QFK_01"]["Curvature_VZ"])]
+    if self.CP.flags & VolkswagenFlags.FORD_CAR:
+      ret.steeringAngleDeg *= 1.1862 # ["LWI_01"]["LWI_Lenkradwinkel"] observed with factor 0.1 instead of 0.0843
+    ret.steeringRateDeg  = pt_cp.vl["LWI_01"]["LWI_Lenkradw_Geschw"] * (1, -1)[int(pt_cp.vl["LWI_01"]["LWI_VZ_Lenkradw_Geschw"])]
+    ret.steeringTorque   = pt_cp.vl["LH_EPS_03"]["EPS_Lenkmoment"] * (1, -1)[int(pt_cp.vl["LH_EPS_03"]["EPS_VZ_Lenkmoment"])]
+    ret.steeringPressed  = abs(ret.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE
+    ret_ic.steeringSlightlyPressed = abs(ret.steeringTorque) > self.CCP.STEER_DRIVER_SLIGHT_PRESS
+    ret_ic.steeringCurvature = -pt_cp.vl["QFK_01"]["Curvature"] * (1, -1)[int(pt_cp.vl["QFK_01"]["Curvature_VZ"])]
+    
     ret.yawRate = -pt_cp.vl["ESC_50"]["Yaw_Rate"] * (1, -1)[int(pt_cp.vl["ESC_50"]["Yaw_Rate_Sign"])] * CV.DEG_TO_RAD
-
+    
+    # Update gear and/or clutch position data.
     if self.CP.flags & VolkswagenFlags.ALT_GEAR:
-      ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Gateway_73"]["GE_Fahrstufe"], None))
+      ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Gateway_73"]["GE_Fahrstufe"], None)) # (candidate for all plattforms MEB and MQB evo)
     else:
       ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Getriebe_11"]["GE_Fahrstufe"], None))
-    in_drive = ret.gearShifter == GearShifter.drive
-
+    drive_mode = ret.gearShifter == GearShifter.drive
+    
     hca_status = self.CCP.hca_status_values.get(pt_cp.vl["QFK_01"]["LatCon_HCA_Status"])
-    ret.steerFaultTemporary, ret.steerFaultPermanent = self.update_hca_state(hca_status, in_drive)
+    hca_status_fluctuation = self.update_hca_status_watchdog(hca_status) if not (self.CP.flags & VolkswagenFlags.STOCK_HCA_PRESENT) else False
+    ret.steerFaultTemporary, ret.steerFaultPermanent, ret_ic.steerFaultWarning = self.update_hca_state(
+      hca_status, drive_mode=drive_mode, hca_watchdog_fail=hca_status_fluctuation
+    )
 
-    ret.carFaultedNonCritical = cam_cp.vl["EA_01"]["EA_Funktionsstatus"] in (3, 4, 5, 6)
+    # VW Emergency Assist status tracking and mitigation
+    self.eps_stock_values = pt_cp.vl["LH_EPS_03"]
+    self.klr_stock_values = pt_cp.vl["KLR_01"] if self.CP.flags & VolkswagenFlags.STOCK_KLR_PRESENT else {}
+    ret.carFaultedNonCritical = cam_cp.vl["EA_01"]["EA_Funktionsstatus"] in (3, 4, 5, 6) # emergency assist always present also if not coded
 
-    ret.gasPressed = pt_cp.vl["Motor_51"]["Accel_Pedal_Pressure"] > 0
-    ret.brakePressed = bool(pt_cp.vl["Motor_14"]["MO_Fahrer_bremst"])
-    ret.parkingBrake = pt_cp.vl["ESC_50"]["EPB_Status"] in (1, 4)  # EPB closing or closed
-    ret.seatbeltUnlatched = pt_cp.vl["Airbag_02"]["AB_Gurtschloss_FA"] != 3
+    # Update gas, brakes, and gearshift.
+    #ret.gasPressed   = pt_cp.vl["Motor_54"]["Accelerator_Pressure"] > 0 # MQBevo offset is not reliable (fluctuation or different statically in small range)
+    ret.gasPressed   = pt_cp.vl["Motor_51"]["Accel_Pedal_Pressure"] > 0 # detects accel pedal "a little bit" later than ["Motor_54"]["Accelerator_Pressure"]
+    ret.brakePressed = bool(pt_cp.vl["Motor_14"]["MO_Fahrer_bremst"]) # includes regen braking by user
+
+    ret.parkingBrake = pt_cp.vl["ESC_50"]["EPB_Status"] in (1, 4) # EPB closing or closed (candidate for all plattforms)
+    #ret.parkingBrake = pt_cp.vl["Gateway_73"]["EPB_Status"] in (1, 4) # this signal is not working for newer models
+
+    # Update door and trunk/hatch lid open status.
     doors = pt_cp.vl["ZV_02"] if bool(pt_cp.vl["Gateway_72"]["ZV_02_alt"]) else pt_cp.vl["Gateway_72"]
     ret.doorOpen = any([doors["ZV_FT_offen"],
                         doors["ZV_BT_offen"],
                         doors["ZV_HFS_offen"],
                         doors["ZV_HBFS_offen"],
                         doors["ZV_HD_offen"]])
-    ret.espDisabled = bool(pt_cp.vl["ESP_21"]["ESP_Tastung_passiv"])
-    ret.espActive = bool(pt_cp.vl["ESP_21"]["ESP_Eingriff"])
 
-    self.acc_type = ext_cp.vl["ACC_18"]["ACC_Typ"]
-    self.esp_standstill = bool(pt_cp.vl["ESC_50"]["Standstill"])
-    if self.CP.flags & VolkswagenFlags.MEB_GEN2:
-      self.esp_hold_confirmation = pt_cp.vl["VMM_02"]["HMS_Status"] == 1
+    # Update seatbelt fastened status.
+    ret.seatbeltUnlatched = pt_cp.vl["Airbag_02"]["AB_Gurtschloss_FA"] != 3
+    
+    # Consume blind-spot monitoring info/warning LED states, if available.
+    # Infostufe: BSM LED on, Warnung: BSM LED flashing
+    if self.CP.flags & VolkswagenFlags.HAS_BSM:
+      bsm_bus = pt_cp if (self.CP.flags & VolkswagenFlags.MEB_GEN2) else ext_cp
+      blindspot_driver    = bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Info_Driver"]) or bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Warn_Driver"])
+      blindspot_passenger = bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Info_Passenger"]) or bool(bsm_bus.vl["MEB_Side_Assist_01"]["Blind_Spot_Warn_Passenger"])
+      car_is_lhd = True if not self.force_rhd_for_bsm else False # TODO
+      ret.leftBlindspot  = blindspot_driver if car_is_lhd else blindspot_passenger
+      ret.rightBlindspot = blindspot_passenger if car_is_lhd else blindspot_driver
+
+    # Consume factory LDW data relevant for factory SWA (Lane Change Assist)
+    # and capture it for forwarding to the blind spot radar controller
+    self.ldw_stock_values = cam_cp.vl["LDW_02"]
+
+    ret.stockFcw = bool(ext_cp.vl["AWV_03"]["FCW_Active"]) if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else False # currently most plausible candidate
+    ret.stockAeb = bool(ext_cp.vl["AWV_03"]["AEB_Active"]) if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else False
+
+    self.acc_type = ext_cp.vl["ACC_18"]["ACC_Typ"] if not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) else 2 # 2: acc stop and go
+    if self.CP.flags & VolkswagenFlags.MQB_EVO:
+      self.esp_standstill = bool(pt_cp.vl["ESC_50"]["Standstill"])
+      self.esp_hold_confirmation = bool(pt_cp.vl["ESP_21"]["ESP_Haltebestaetigung"])
     else:
-      self.esp_hold_confirmation = self.esp_standstill
+      self.esp_standstill = pt_cp.vl["ESC_50"]["Motion_State"] == 3
+      if self.CP.flags & VolkswagenFlags.MEB_GEN2:
+        self.esp_hold_confirmation = pt_cp.vl["VMM_02"]["HMS_Status"] == 1
+      else:
+        self.esp_hold_confirmation = self.esp_standstill
     self.travel_assist_available = bool(cam_cp.vl["TA_01"]["Travel_Assist_Available"])
-    ret.stockFcw = bool(ext_cp.vl["AWV_03"]["FCW_Active"])
-    ret.stockAeb = bool(ext_cp.vl["AWV_03"]["AEB_Active"])
 
     ret.cruiseState.available = pt_cp.vl["Motor_51"]["TSK_Status"] in (2, 3, 4, 5)
-    ret.cruiseState.enabled = pt_cp.vl["Motor_51"]["TSK_Status"] in (3, 4, 5)
-    ret.cruiseState.nonAdaptive = bool(pt_cp.vl["Motor_51"]["TSK_Limiter_ausgewaehlt"])
+    ret.cruiseState.enabled   = pt_cp.vl["Motor_51"]["TSK_Status"] in (3, 4, 5)
 
-    tsk_faulted = pt_cp.vl["Motor_51"]["TSK_Status"] in (6, 7)
+    if self.CP.pcmCruise:
+      # Cruise Control mode; check for distance UI setting from the radar.
+      # ECM does not manage this, so do not need to check for openpilot longitudinal
+      ret.cruiseState.nonAdaptive = bool(ext_cp.vl["ACC_19"]["ACC_Limiter_Mode"])
+    else:
+      # Speed limiter mode; ECM faults if we command ACC while not pcmCruise
+      ret.cruiseState.nonAdaptive = bool(pt_cp.vl["Motor_51"]["TSK_Limiter_ausgewaehlt"])
+
+    tsk_status = pt_cp.vl["Motor_51"]["TSK_Status"]
+    tsk_faulted = tsk_status in (6, 7)
     engine_off = pt_cp.vl["Motor_54"]["Engine_On"] == 0
-    long_control_inhibit = pt_cp.vl["VMM_02"]["Long_Control_Inhibit"] == 2
-    ret.accFaulted = (self.update_acc_fault(tsk_faulted, engine_off, long_control_inhibit) or
-                      ext_cp.vl["AWV_03"]["AWV_Unavailable"] == 1)  # AEB unavailable (i.e. radar covered)
 
-    # TSK winds braking down through brake_only after driver brakes at low speeds. Requesting drive-off in this
-    # state can fault TSK, and stock refuses to engage here as well, so block entry until it clears.
-    # Secondly, after harshly braking, long control is temporarily inhibited (ignored as a fault above)
-    ret.carNotReady = pt_cp.vl["Motor_51"]["TSK_Status"] == 5 or long_control_inhibit
+    # Long_Control_Inhibit is currently identified only in the MEB DBC. MQB
+    # Evo uses the same brake_only TSK state below, but has no verified
+    # equivalent bit yet.
+    long_control_inhibit = (self.CP.flags & VolkswagenFlags.MEB and
+                            pt_cp.vl["VMM_02"]["Long_Control_Inhibit"] == 2)
 
+    aeb_unavailable = (not (self.CP.flags & VolkswagenFlags.DISABLE_RADAR) and
+                       bool(ext_cp.vl["AWV_03"]["AWV_Unavailable"]))
+    # MEB has verified leading indicators for the short TSK fault tail, so use
+    # upstream's measured 10-frame window. MQB Evo has no identified VMM
+    # inhibit signal; retain the fork's conservative brake-based 300-frame
+    # fallback until an equivalent signal is verified from logs.
+    if self.CP.flags & VolkswagenFlags.MEB:
+      transient_inhibit = engine_off or long_control_inhibit
+      recovery_frames = 10
+    else:
+      transient_inhibit = engine_off or (ret.parkingBrake and not drive_mode) or ret.brakePressed
+      recovery_frames = 300
+    ret.accFaulted = (self.update_acc_fault(tsk_faulted,
+                                            transient_inhibit=transient_inhibit,
+                                            recovery_frames=recovery_frames) or
+                      aeb_unavailable)
+
+    radar_disable_failed = bool(RADAR_DISABLE_STATE["error"] and self.CP.flags & VolkswagenFlags.DISABLE_RADAR)
+    ret_ic.radarDisableFailed = radar_disable_failed
+
+    # Stock refuses engagement while TSK is winding braking down. Requesting
+    # drive-off here can fault TSK. MEB additionally exposes the VMM inhibit
+    # after harsh braking. A failed camera-position radar disable must also
+    # prevent engaging a controller which intentionally emits no ACC frames.
+    ret.carNotReady = tsk_status == 5 or bool(long_control_inhibit) or radar_disable_failed
+
+    ret.cruiseState.standstill = self.CP.pcmCruise and self.esp_hold_confirmation
+
+    # Update ACC setpoint. When the setpoint is zero or there's an error, the
+    # radar sends a set-speed of ~90.69 m/s / 203mph.
+    if self.CP.pcmCruise:
+      ret.cruiseState.speed = int(round(ext_cp.vl["ACC_19"]["ACC_Wunschgeschw_02"])) * CV.KPH_TO_MS
+      if ret.cruiseState.speed > 90:
+        ret.cruiseState.speed = 0
+
+    # Speed Limit
+    raining = pt_cp.vl["RLS_01"]["RS_Regenmenge"] > 0
+    vze_04_values = cam_cp.vl["VZE_04"] if self.CP.flags & VolkswagenFlags.STOCK_VZE_PRESENT else {} # Traffic Sign Recognition
+    psd_04_values = alt_cp.vl["PSD_04"] if self.CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT else {} # Predicative Street Data
+    psd_05_values = alt_cp.vl["PSD_05"] if self.CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT else {}
+    psd_06_values = alt_cp.vl["PSD_06"] if self.CP.flags & VolkswagenFlags.STOCK_PSD_PRESENT else {}
+    psd_06_values = pt_cp.vl["PSD_06"] if not psd_06_values and self.CP.flags & VolkswagenFlags.STOCK_PSD_06_PRESENT else psd_06_values # try to get from bus 0
+    diagnose_01_values = pt_cp.vl["Diagnose_01"] if self.CP.flags & VolkswagenFlags.STOCK_DIAGNOSE_01_PRESENT else {}
+
+    self.speed_limit_mgr.enable_predicative_speed_limit(self.enable_predicative_speed_limit, self.enable_pred_react_to_speed_limits, self.enable_pred_react_to_curves)
+    self.speed_limit_mgr.update(ret.vEgo, psd_04_values, psd_05_values, psd_06_values, vze_04_values, raining, diagnose_01_values)
+    ret_ic.cruiseSpeedLimit = self.speed_limit_mgr.get_speed_limit()
+    ret_ic.cruiseSpeedLimitPredicative = self.speed_limit_mgr.get_speed_limit_predicative()
+    ret_ic.cruiseSpeedLimitPredicativeType = self.speed_limit_mgr.get_speed_limit_predicative_type()
+    self.speed_limit_predicative_type = ret_ic.cruiseSpeedLimitPredicativeType
+
+    ret_sp.speedLimit = ret_ic.cruiseSpeedLimit
+    
+    # Update button states for turn signals and ACC controls, capture all ACC button state/config for passthrough
+    # turn signal effect
+    self.left_blinker_active  = bool(pt_cp.vl["Blinkmodi_02"]["BM_links"])
+    self.right_blinker_active = bool(pt_cp.vl["Blinkmodi_02"]["BM_rechts"])
+    # turn signal cause (see door logic same schema ["Gateway_72"]["SMLS_01_alt"] is not neccessary -> SMLS_01 seems to always work)
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(240, pt_cp.vl["SMLS_01"]["BH_Blinker_li"],
                                                                             pt_cp.vl["SMLS_01"]["BH_Blinker_re"])
 
-    if self.CP.flags & VolkswagenFlags.HAS_BSM:
-      bsm_cp = pt_cp if self.CP.flags & VolkswagenFlags.MEB_GEN2 else ext_cp
-      ret.leftBlindspot = (bool(bsm_cp.vl["MEB_Side_Assist_01"]["Blind_Spot_Info_Driver"]) or
-                           bool(bsm_cp.vl["MEB_Side_Assist_01"]["Blind_Spot_Warn_Driver"]))
-      ret.rightBlindspot = (bool(bsm_cp.vl["MEB_Side_Assist_01"]["Blind_Spot_Info_Passenger"]) or
-                            bool(bsm_cp.vl["MEB_Side_Assist_01"]["Blind_Spot_Warn_Passenger"]))
-
-    self.eps_stock_values = pt_cp.vl["LH_EPS_03"]
-    self.ldw_stock_values = cam_cp.vl["LDW_02"] if self.CP.networkLocation == NetworkLocation.fwdCamera else {}
+    # detect button configuration
+    # for latched main cruise button (or no main button present), there is probably a physical cancel button
+    # existing main cruise push button is probably used as cancel button if present
+    main_cruise_latching = not bool(pt_cp.vl["GRA_ACC_01"]["GRA_Typ_Hauptschalter"])
+    buttons = self.CCP.BUTTONS_ALT if main_cruise_latching else self.CCP.BUTTONS
+    self.gra_driver_buttons = [b for b in buttons if b.can_addr == "GRA_ACC_01"]
+    ret.buttonEvents = self.create_button_events(pt_cp, buttons)
     self.gra_stock_values = pt_cp.vl["GRA_ACC_01"]
-    self.klr_stock_values = pt_cp.vl["KLR_01"] if self.CP.flags & VolkswagenFlags.STOCK_KLR_PRESENT else {}
+    
+    # Additional safety checks performed in CarInterface.
+    ret.espDisabled = bool(pt_cp.vl["ESP_21"]["ESP_Tastung_passiv"]) # this is also true for ESC Sport mode
+    ret.espActive   = bool(pt_cp.vl["ESP_21"]["ESP_Eingriff"])
 
-    ret.buttonEvents = self.create_button_events(pt_cp, self.CCP.BUTTONS)
-    ret.lowSpeedAlert = self.update_low_speed_alert(ret.vEgo)
+    self.ea_hud_stock_values = cam_cp.vl["EA_02"] if self.CP.flags & VolkswagenFlags.STOCK_EA_PRESENT else {}
+    self.ea_control_stock_values = cam_cp.vl["EA_01"] if self.CP.flags & VolkswagenFlags.STOCK_EA_PRESENT else {}
 
+    if self.CP.flags & VolkswagenFlags.MEB:
+      ret.fuelGauge = pt_cp.vl["Motor_16"]["MO_Energieinhalt_BMS"]
+      
+      # EV battery details
+      ret_ic.batteryDetails.charge = pt_cp.vl["Motor_16"]["MO_Energieinhalt_BMS"] # battery charge WattHours
+      if self.CP.networkLocation == NetworkLocation.gateway:
+        ret_ic.batteryDetails.heaterActive = bool(alt_cp.vl["MEB_HVEM_03"]["PTC_ON"]) # battery heater active
+        ret_ic.batteryDetails.voltage      = alt_cp.vl["MEB_HVEM_01"]["Battery_Voltage"] # battery voltage
+        ret_ic.batteryDetails.capacity     = alt_cp.vl["BMS_04"]["BMS_Kapazitaet_02"] * ret_ic.batteryDetails.voltage # EV battery capacity WattHours
+        ret_ic.batteryDetails.soc          = ret_ic.batteryDetails.charge / ret_ic.batteryDetails.capacity * 100 if ret_ic.batteryDetails.capacity > 0 else 0 # battery SoC in percent
+        ret_ic.batteryDetails.power        = alt_cp.vl["MEB_HVEM_01"]["Engine_Power"] # engine power output
+        ret_ic.batteryDetails.temperature  = alt_cp.vl["DCDC_03"]["DC_Temperatur"] # dcdc converter temperature
+      
     self.frame += 1
-    return ret, ret_sp
+    return ret, ret_sp, ret_ic
 
-  def update_mlb(self, pt_cp, cam_cp, ext_cp, alt_cp) -> tuple[structs.CarState, structs.CarStateSP]:
+  def update_mlb(self, pt_cp, cam_cp, ext_cp, alt_cp) -> tuple[structs.CarState, structs.CarStateSP, structs.CarStateIC]:
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
+    ret_ic = structs.CarStateIC()
 
     self.parse_wheel_speeds(ret,
       pt_cp.vl["ESP_03"]["ESP_VL_Radgeschw"],
@@ -359,7 +498,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = alt_cp.vl["TSK_04"]["TSK_Status_GRA_ACC_02"] == 3
     ret.cruiseState.speed = ext_cp.vl["ACC_02"]["ACC_Wunschgeschw_02"] * CV.KPH_TO_MS
 
-    self.parse_mlb_mqb_steering_state(ret, pt_cp)
+    self.parse_mlb_mqb_steering_state(ret, ret_ic, pt_cp)
 
     brake_pedal_pressed = bool(pt_cp.vl["Motor_03"]["MO_Fahrer_bremst"])
     brake_pressure_detected = bool(pt_cp.vl["ESP_05"]["ESP_Fahrer_bremst"])
@@ -391,7 +530,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.standstill = ret.vEgoRaw == 0
 
     self.frame += 1
-    return ret, ret_sp
+    return ret, ret_sp, ret_ic
 
   def update_low_speed_alert(self, v_ego: float) -> bool:
     # Low speed steer alert hysteresis logic
@@ -401,35 +540,52 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.low_speed_alert = False
     return self.low_speed_alert
 
-  def parse_mlb_mqb_steering_state(self, ret, pt_cp):
+  def parse_mlb_mqb_steering_state(self, ret, ret_ic, pt_cp, drive_mode=True):
     ret.steeringAngleDeg = pt_cp.vl["LWI_01"]["LWI_Lenkradwinkel"] * (1, -1)[int(pt_cp.vl["LWI_01"]["LWI_VZ_Lenkradwinkel"])]
     ret.steeringRateDeg = pt_cp.vl["LWI_01"]["LWI_Lenkradw_Geschw"] * (1, -1)[int(pt_cp.vl["LWI_01"]["LWI_VZ_Lenkradw_Geschw"])]
     ret.steeringTorque = pt_cp.vl["LH_EPS_03"]["EPS_Lenkmoment"] * (1, -1)[int(pt_cp.vl["LH_EPS_03"]["EPS_VZ_Lenkmoment"])]
     ret.steeringPressed = abs(ret.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE
 
     hca_status = self.CCP.hca_status_values.get(pt_cp.vl["LH_EPS_03"]["EPS_HCA_Status"])
-    ret.steerFaultTemporary, ret.steerFaultPermanent = self.update_hca_state(hca_status)
+    ret.steerFaultTemporary, ret.steerFaultPermanent, ret_ic.steerFaultWarning = self.update_hca_state(hca_status, drive_mode)
+    return
+    
+  def update_hca_status_watchdog(self, hca_status):
+    # On MY2025+ vehicles the steering command path moves to Automotive Ethernet, where it cannot be intercepted here.
+    # Detect the resulting fluctuating HCA status so a user-facing warning can be raised.
+    current_frame = self.frame
+    if self.hca_status_last is not None and hca_status is not None and hca_status != self.hca_status_last:
+      self.hca_status_fluctuation_frames.append(current_frame)
+    self.hca_status_last = hca_status
+    while self.hca_status_fluctuation_frames and current_frame - self.hca_status_fluctuation_frames[0] >= self.CCP.HCA_STATUS_WATCHDOG_WINDOW_FRAMES:
+      self.hca_status_fluctuation_frames.popleft()
 
-  def update_hca_state(self, hca_status, in_drive=True):
+    self.hca_status_fluct_counter = len(self.hca_status_fluctuation_frames)
+    return self.hca_status_fluct_counter >= self.CCP.HCA_STATUS_WATCHDOG_MAX_FLUCTUATION_FRAMES
+
+  def update_hca_state(self, hca_status, drive_mode=True, hca_watchdog_fail=False):
     # Treat FAULT as temporary for worst likely EPS recovery time, for cars without factory Lane Assist
     # DISABLED means the EPS hasn't been configured to support Lane Assist
     self.eps_init_complete = self.eps_init_complete or (hca_status in ("DISABLED", "READY", "ACTIVE") or self.frame > 600)
-    perm_fault = in_drive and hca_status == "DISABLED" or (self.eps_init_complete and hca_status == "FAULT")
-    temp_fault = in_drive and hca_status in ("REJECTED", "PREEMPTED") or not self.eps_init_complete
-    return temp_fault, perm_fault
-
-  def update_acc_fault(self, acc_fault, engine_off, long_inhibit, recovery_frames=10):
-    # TSK temporarily faults when car is "off" (no power steering), and shortly after driver harshly brakes.
-    # Both conditions rise with or slightly before TSK fault, and the fault trails the conditions clearing by under 100 ms
-    if engine_off or long_inhibit:
-      self.tsk_recovery_timer = self.frame
-    return acc_fault and self.frame - self.tsk_recovery_timer >= recovery_frames
+    perm_fault = (drive_mode and hca_status == "DISABLED") or (self.eps_init_complete and hca_status == "FAULT")
+    warning = drive_mode and hca_watchdog_fail
+    temp_fault = (drive_mode and hca_status in ("REJECTED", "PREEMPTED")) or not self.eps_init_complete
+    return temp_fault, perm_fault, warning
+    
+  def update_acc_fault(self, acc_fault, transient_inhibit=False, recovery_frames=10):
+    # TSK can temporarily report a fault while the car is off, after hard
+    # braking, or while VMM inhibits longitudinal control. Mask only that
+    # recovery tail; carNotReady separately prevents engagement throughout the
+    # brake_only/inhibit state.
+    if transient_inhibit:
+      self.cruise_recovery_timer = self.frame
+    return acc_fault and self.frame - self.cruise_recovery_timer >= recovery_frames
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):
     if CP.flags & VolkswagenFlags.PQ:
       return CarState.get_can_parsers_pq(CP)
-    elif CP.flags & VolkswagenFlags.MEB:
+    elif CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.MQB_EVO):
       return CarState.get_can_parsers_meb(CP)
 
     # manually configure some optional and variable-rate/edge-triggered messages
@@ -466,11 +622,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ("SMLS_01", 1),       # From Stalk Controls
     ]
     if CP.networkLocation == NetworkLocation.fwdCamera:
-      pt_messages.append(("AWV_03", 1)) # Front Collision Detection (1 Hz when inactive, 50 Hz when active)
-
+      if not (CP.flags & VolkswagenFlags.DISABLE_RADAR):
+        pt_messages.append(("AWV_03", 1)) # Front Collision Detection (1 Hz when inactive, 50 Hz when active)
+      
     cam_messages = []
     if CP.networkLocation == NetworkLocation.gateway:
-      cam_messages.append(("AWV_03", 1)) # Front Collision Detection (1 Hz when inactive, 50 Hz when active)
+      if not (CP.flags & VolkswagenFlags.DISABLE_RADAR):
+        cam_messages.append(("AWV_03", 1)) # Front Collision Detection (1 Hz when inactive, 50 Hz when active)
     CarStateExt.get_parser(cam_messages)
 
     return {

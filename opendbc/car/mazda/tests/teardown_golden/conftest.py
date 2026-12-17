@@ -97,14 +97,14 @@ def controller_params(candidate=CAR.MAZDA_CX5_2022, car_fw=None) -> CarControlle
 def car_interface(alpha_long=True, candidate=CAR.MAZDA_CX5_2022, car_fw=None) -> CarInterface:
   CP = car_params(candidate, alpha_long=alpha_long, car_fw=car_fw)
   CP_SP = car_params_sp(CP, candidate, alpha_long=alpha_long, car_fw=car_fw)
-  return CarInterface(CP, CP_SP)
+  return CarInterface(CP, CP_SP, structs.CarParamsIC())
 
 
 def car_controller(alpha_long=True, candidate=CAR.MAZDA_CX5_2022) -> CarController:
   CP = car_params(candidate, alpha_long=alpha_long)
   CP_SP = car_params_sp(CP, candidate, alpha_long=alpha_long)
   assert CP.openpilotLongitudinalControl == alpha_long
-  return CarController({Bus.pt: DBC_NAME}, CP, CP_SP)
+  return CarController({Bus.pt: DBC_NAME}, CP, CP_SP, structs.CarParamsIC())
 
 
 # capnp messages
@@ -219,7 +219,7 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, friction_braking=F
 
 def mazda_car_state(CP, CP_SP, **kwargs) -> CarState:
   """The port's own CarState, with the camera pass-through dicts a real parser hands it."""
-  cs = CarState(CP, CP_SP)
+  cs = CarState(CP, CP_SP, structs.CarParamsIC())
   parsers = CarState.get_can_parsers(CP, CP_SP)
   cs.cam_lkas = parsers[Bus.cam].vl["CAM_LKAS"]
   cs.cam_laneinfo = parsers[Bus.cam].vl["CAM_LANEINFO"]
@@ -251,7 +251,7 @@ def step(cc: CarController, cs: CarState, **kwargs):
   """One full CarController.update() frame. Returns (actuators, can_sends)."""
   cc_kw, cc_sp_kw, cs_kw = split_inputs(kwargs)
   set_car_state(cs, **cs_kw)
-  return cc.update(car_control(**cc_kw), car_control_sp(**cc_sp_kw), cs, 0)
+  return cc.update(car_control(**cc_kw), car_control_sp(**cc_sp_kw), structs.CarControlIC(), cs, 0)
 
 
 def step_long(cc: CarController, cs: CarState, **kwargs):
