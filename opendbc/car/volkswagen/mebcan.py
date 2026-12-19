@@ -425,20 +425,7 @@ def get_desired_gap(distance_bars, desired_gap, current_gap_signal):
   return gap
 
 
-def get_acc_display_prio(acc_control, fcw_alert, show_distance_bars, mqb_evo):
-  # 0 highest .. 3 none. MQBevo stock: 2 while regulating, 1 only while the distance bars pop up, 3 off or standby;
-  # a constant 1 keeps the cluster's ACC pop-up (the set speed) in front of the lead car and distance bars
-  engaged = acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE)
-  if fcw_alert and engaged:
-    return 0
-  if not mqb_evo:
-    return 1
-  if show_distance_bars and engaged:
-    return 1
-  return 2 if engaged else 3
-
-
-def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, acc_19, mqb_evo=False):
+def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, acc_19):
 
   values = acc_19
   values.update({
@@ -446,7 +433,7 @@ def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, di
     "ACC_Tempolimit":                map_speed_to_acc_tempolimit(speed_limit) if acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # display speed limits (message type defined by ACC_Events)
     "ACC_Wunschgeschw_02":           set_speed if set_speed < 250 else 327.36,
     "ACC_Gesetzte_Zeitluecke":       distance_bars, # 5 distance bars available (3 are used by OP)
-    "ACC_Display_Prio":              get_acc_display_prio(acc_control, fcw_alert, show_distance_bars, mqb_evo),
+    "ACC_Display_Prio":              0 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 1, # probably keeping warning in front
     "ACC_Optischer_Fahrerhinweis":   1 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # enables optical warning
     "ACC_Akustischer_Fahrerhinweis": 3 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # enables sound warning
     "ACC_Texte_Zusatzanz_02":        11 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # type of warning: Break!

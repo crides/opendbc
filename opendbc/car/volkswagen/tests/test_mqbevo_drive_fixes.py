@@ -1,4 +1,4 @@
-"""MQBevo fixes from the ic-1.0 test drives: the distance rocker, the engine auto stop at a hold, the cluster's ACC display."""
+"""MQBevo fixes from the ic-1.0 test drives: the distance rocker, the engine auto stop at a hold."""
 from types import SimpleNamespace
 import unittest
 
@@ -67,16 +67,3 @@ class TestEngineAutoStop(unittest.TestCase):
     self.assertEqual(info(mebcan.ACC_HMS_HOLD, False), 1)
     self.assertEqual(info(mebcan.ACC_HMS_HOLD, True), 0)
     self.assertEqual(info(mebcan.ACC_HMS_RELEASE, False), 2)
-
-
-class TestDisplayPrio(unittest.TestCase):
-  def test_mqbevo_matches_stock(self):
-    prio = mebcan.get_acc_display_prio
-    self.assertEqual(prio(mebcan.ACC_HUD_ACTIVE, False, False, True), 2)
-    self.assertEqual(prio(mebcan.ACC_HUD_OVERRIDE, False, False, True), 2)
-    self.assertEqual(prio(mebcan.ACC_HUD_ACTIVE, False, True, True), 1)  # distance bars pop up
-    self.assertEqual(prio(mebcan.ACC_HUD_ACTIVE, True, False, True), 0)  # fcw
-    self.assertEqual(prio(mebcan.ACC_HUD_ENABLED, False, False, True), 3)
-
-  def test_meb_keeps_its_constant_prio(self):
-    self.assertEqual(mebcan.get_acc_display_prio(mebcan.ACC_HUD_ACTIVE, False, False, False), 1)
