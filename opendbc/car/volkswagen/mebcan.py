@@ -172,7 +172,7 @@ class MebLongStateMachine:
   ENGINE_RESTART_LEAD_SPEED = 1.0  # m/s
   # ours: ask for the engine (ACC_StartStopp_Info 2) as soon as the lead moves off, not at stock's 1-2 m/s nor at
   # the hold release: the restart then runs while the planner decides to go. A stopped lead reads <0.1 m/s on radar
-  ENGINE_START_LEAD_SPEED = 0.3  # m/s
+  ENGINE_START_LEAD_SPEED = 0.2  # m/s, radar reads 0.25 m/s steps: its first step
   ENGINE_START_FRAMES = 2  # updates over it, against a one-off reading
 
   def __init__(self, CP, CCP):

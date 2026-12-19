@@ -51,11 +51,11 @@ class TestEngineAutoStop(unittest.TestCase):
     state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
     self.assertTrue(self.held_updates(state, state.ENGINE_STOP_FRAMES))
     self.assertFalse(state.engine_start_early)
-    self.held_updates(state, 1, lead_v=0.2)  # creeping under the threshold: nothing
+    self.held_updates(state, 1, lead_v=0.1)  # radar jitter on a stopped lead: nothing
     self.assertFalse(state.engine_start_early)
-    self.held_updates(state, 1, lead_v=0.4)  # one reading: debounced
+    self.held_updates(state, 1, lead_v=0.25)  # one reading: debounced
     self.assertFalse(state.engine_start_early)
-    self.assertFalse(self.held_updates(state, 1, lead_v=0.4))
+    self.assertFalse(self.held_updates(state, 1, lead_v=0.25))
     self.assertTrue(state.engine_start_early)
     # latched while held, even if the lead's speed dips again
     self.assertFalse(self.held_updates(state, 5, lead_v=0.0))
