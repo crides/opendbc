@@ -174,7 +174,7 @@ class MebLongStateMachine:
   # the hold release: the restart then runs while the planner decides to go. A stopped lead reads <0.1 m/s on radar
   ENGINE_START_LEAD_SPEED = 0.2  # m/s, radar reads 0.25 m/s steps: its first step
   ENGINE_START_FRAMES = 2  # updates over it, against a one-off reading
-  # an auto-stopped engine takes ~0.8 s to start (crank to idle, test drives): keep the hold until it runs, so the
+  # an auto-stopped engine takes ~0.2 s from crank to 500 rpm, ~0.3 s to idle (test drives): keep the hold until it runs, so the
   # release never comes without drive torque. Unknown engine speed doesn't wait; nor does a start taking too long
   ENGINE_RUNNING_RPM = 500
   ENGINE_WAIT_MAX = 3.0  # s
