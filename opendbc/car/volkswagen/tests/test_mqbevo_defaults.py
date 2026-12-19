@@ -16,6 +16,8 @@ def test_mqbevo_long_on_without_alpha_toggle(car):
   CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], alpha_long=False, is_release=False, docs=False)
   assert CP.openpilotLongitudinalControl and not CP.pcmCruise
   assert CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL
+  # the alpha toggle is not offered: openpilot reads it whenever it is available
+  assert not CP.alphaLongitudinalAvailable
 
 
 def test_meb_long_still_behind_alpha_toggle():

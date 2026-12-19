@@ -171,6 +171,10 @@ class CarInterface(CarInterfaceBase):
       safety_configs[0].safetyParam |= VolkswagenSafetyFlags.LONG_CONTROL.value
       if ret.transmissionType == TransmissionType.manual:
         ret.minEnableSpeed = 4.5
+    if mqb_evo_long and not docs:
+      # not an alpha feature here: openpilot's UI, card and sunnylink read the alpha toggle whenever it is
+      # available, and with it off would show and treat the car as stock cruise (the speed dial, no lead)
+      ret.alphaLongitudinalAvailable = False
 
     # Per-vehicle overrides
 
