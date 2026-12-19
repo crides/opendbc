@@ -205,7 +205,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                            accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held,
                                                            CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available,
                                                            CS.acc_18_stock_values, stopping_distance,
-                                                           engine_stop_allowed=self.meb_long_state.engine_stop_allowed))
+                                                           engine_stop_allowed=self.meb_long_state.engine_stop_allowed,
+                                                           engine_start_early=self.meb_long_state.engine_start_early))
 
       else:
         starting = actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25)

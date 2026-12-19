@@ -47,6 +47,28 @@ class TestEngineAutoStop(unittest.TestCase):
     self.assertFalse(self.held_updates(state, 1, lead_v=1.5))
     self.assertFalse(self.held_updates(state, state.ENGINE_STOP_FRAMES - 1))
 
+  def test_the_lead_moving_off_starts_the_engine_before_the_release(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
+    self.assertTrue(self.held_updates(state, state.ENGINE_STOP_FRAMES))
+    self.assertFalse(state.engine_start_early)
+    self.held_updates(state, 1, lead_v=0.2)  # creeping under the threshold: nothing
+    self.assertFalse(state.engine_start_early)
+    self.held_updates(state, 1, lead_v=0.4)  # one reading: debounced
+    self.assertFalse(state.engine_start_early)
+    self.assertFalse(self.held_updates(state, 1, lead_v=0.4))
+    self.assertTrue(state.engine_start_early)
+    # latched while held, even if the lead's speed dips again
+    self.assertFalse(self.held_updates(state, 5, lead_v=0.0))
+    self.assertTrue(state.engine_start_early)
+    # the hold ends: the release's own request takes over
+    self.held_updates(state, 1, enabled=False)
+    self.assertFalse(state.engine_start_early)
+
+  def test_meb_never_starts_it_early(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_ID3_MK1)
+    self.held_updates(state, 10, lead_v=2.0)
+    self.assertFalse(state.engine_start_early)
+
   def test_meb_never_allows_it(self):
     state = H.make_state_machine(CAR.VOLKSWAGEN_ID3_MK1)
     self.assertFalse(self.held_updates(state, 10 * state.ENGINE_STOP_FRAMES))
@@ -58,12 +80,14 @@ class TestEngineAutoStop(unittest.TestCase):
     CP = SimpleNamespace(carFingerprint=CAR.VOLKSWAGEN_GOLF_MK8, flags=CAR.VOLKSWAGEN_GOLF_MK8.config.flags)
     packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
 
-    def info(hold_type, stop_allowed):
+    def info(hold_type, stop_allowed, start_early=False):
       (addr, dat, bus), *_ = mebcan.create_acc_accel_control(packer, 0, CP, 0, True, 0, 0, 0, 0, 0.0, mebcan.ACC_CTRL_ACTIVE, hold_type,
-                                                             False, False, True, 0.0, False, {}, engine_stop_allowed=stop_allowed)
+                                                             False, False, True, 0.0, False, {}, engine_stop_allowed=stop_allowed,
+                                                             engine_start_early=start_early)
       from opendbc.can.dbc import DBC as D
       sig = next(m for m in D(DBC[CP.carFingerprint][Bus.pt]).msgs.values() if m.address == addr).sigs["ACC_StartStopp_Info"]
       return sig.get_raw_value(dat)
     self.assertEqual(info(mebcan.ACC_HMS_HOLD, False), 1)
     self.assertEqual(info(mebcan.ACC_HMS_HOLD, True), 0)
     self.assertEqual(info(mebcan.ACC_HMS_RELEASE, False), 2)
+    self.assertEqual(info(mebcan.ACC_HMS_HOLD, False, start_early=True), 2)

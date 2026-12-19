@@ -170,6 +170,10 @@ class MebLongStateMachine:
   # (1, the engine restarts) as soon as the lead moves off (seen at 1.2-2 m/s), before the hold releases
   ENGINE_STOP_DELAY = 2.2  # s
   ENGINE_RESTART_LEAD_SPEED = 1.0  # m/s
+  # ours: ask for the engine (ACC_StartStopp_Info 2) as soon as the lead moves off, not at stock's 1-2 m/s nor at
+  # the hold release: the restart then runs while the planner decides to go. A stopped lead reads <0.1 m/s on radar
+  ENGINE_START_LEAD_SPEED = 0.3  # m/s
+  ENGINE_START_FRAMES = 2  # updates over it, against a one-off reading
 
   def __init__(self, CP, CCP):
     self.CCP = CCP
@@ -190,6 +194,8 @@ class MebLongStateMachine:
     self.ENGINE_STOP_FRAMES = round(self.ENGINE_STOP_DELAY / (DT_CTRL * CCP.ACC_CONTROL_STEP))
     self.held_frames = 0  # updates spent held at a stop with the lead stopped
     self.engine_stop_allowed = False  # MQBevo: ACC_StartStopp_Info 0, read by create_acc_accel_control
+    self.lead_off_frames = 0  # updates held with the lead moving off
+    self.engine_start_early = False  # MQBevo: ACC_StartStopp_Info 2 before the hold releases, read by create_acc_accel_control
 
   def _get_acc_status(self, CS, CC) -> int:
     # stateless
@@ -303,6 +309,17 @@ class MebLongStateMachine:
       self.held_frames = 0
     self.engine_stop_allowed = self.held_frames >= self.ENGINE_STOP_FRAMES
 
+    # MQBevo: the lead moving off starts the engine; latched for the rest of the hold, so a dip in its speed can't stop it again
+    lead_off = lead is not None and lead.status and lead.vLead > self.ENGINE_START_LEAD_SPEED
+    if self.mqb_evo and CC.enabled and held:
+      self.lead_off_frames = self.lead_off_frames + 1 if lead_off else (self.lead_off_frames if self.engine_start_early else 0)
+    else:
+      self.lead_off_frames = 0
+    self.engine_start_early = self.lead_off_frames >= self.ENGINE_START_FRAMES
+    if self.engine_start_early:
+      self.held_frames = 0
+      self.engine_stop_allowed = False
+
     # driving off from a hold (drives ACC_Anfahren; MQBevo stock never sets it)
     leaving_standstill = acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and not self.mqb_evo
 
@@ -340,7 +357,8 @@ class SunnypilotMebLongStateMachine(MebLongStateMachine):
 
 def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk, lower_jerk, upper_control_limit, lower_control_limit,
                              accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held, speed,
-                             travel_assist_available, acc_18, stopping_distance=None, engine_stop_allowed=False):
+                             travel_assist_available, acc_18, stopping_distance=None, engine_stop_allowed=False,
+                             engine_start_early=False):
   # active longitudinal control disables one pedal driving (regen mode) while using overriding mechnism
   # error mitigation when stopping or stopped: (newer gen cars can be very sensitive)
   # - send 0 m stopping distance for cars in kind of parameterized stopping mode (stopping accel -0.2 seen for those cars)
@@ -358,8 +376,10 @@ def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk,
   full_stop_no_start = held and not leaving_standstill
 
   # MQBevo engine start request while launching from a hold: keyed on the ANFAHREN request, not
-  # leaving_standstill, which the MQBevo state machine keeps false (stock never sets ACC_Anfahren)
-  engine_start_request = acc_enabled and acc_hold_type == ACC_HMS_RELEASE and bool(CP.flags & VolkswagenFlags.MQB_EVO)
+  # leaving_standstill, which the MQBevo state machine keeps false (stock never sets ACC_Anfahren);
+  # and earlier, held, once the lead moves off (engine_start_early)
+  engine_start_request = acc_enabled and (acc_hold_type == ACC_HMS_RELEASE or engine_start_early) and \
+                         bool(CP.flags & VolkswagenFlags.MQB_EVO)
 
   values = acc_18
   values.update({
