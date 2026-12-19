@@ -69,6 +69,44 @@ class TestEngineAutoStop(unittest.TestCase):
     self.held_updates(state, 10, lead_v=2.0)
     self.assertFalse(state.engine_start_early)
 
+  def launch(self, state, rpm, n=1):
+    """Held at a stop, the planner wanting to go: the hold types sent."""
+    CS = H.make_car_state(v_ego=0.0, esp_hold=True, esp_standstill=True)
+    CS.engine_rpm = rpm
+    CC = H.make_car_control(long_state=LongCtrlState.pid, accel=1.0)
+    CC_SP = H.make_car_control_sp(lead_status=True, lead_v=1.0, lead_drel=4.0)
+    return [state.update(CS, CC, CC_SP, 1.0)[2] for _ in range(n)]
+
+  def hold(self, state):
+    self.held_updates(state, 3)
+    self.assertEqual(state.prev_acc_hold_type, mebcan.ACC_HMS_HOLD)
+
+  def test_the_release_waits_for_an_auto_stopped_engine(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
+    self.hold(state)
+    self.assertEqual(self.launch(state, 0.0, 10), [mebcan.ACC_HMS_HOLD] * 10)
+    self.assertTrue(state.engine_start_early)  # the engine start goes out meanwhile
+    self.assertEqual(self.launch(state, 300.0), [mebcan.ACC_HMS_HOLD])  # cranking
+    self.assertEqual(self.launch(state, 800.0), [mebcan.ACC_HMS_RELEASE])
+
+  def test_a_running_engine_or_unknown_speed_doesnt_wait(self):
+    for rpm in (800.0, None):
+      state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
+      self.hold(state)
+      self.assertEqual(self.launch(state, rpm), [mebcan.ACC_HMS_RELEASE], rpm)
+
+  def test_a_start_taking_too_long_releases_anyway(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
+    self.hold(state)
+    types = self.launch(state, 0.0, state.ENGINE_WAIT_MAX_FRAMES + 1)
+    self.assertEqual(types[:-1], [mebcan.ACC_HMS_HOLD] * state.ENGINE_WAIT_MAX_FRAMES)
+    self.assertEqual(types[-1], mebcan.ACC_HMS_RELEASE)
+
+  def test_meb_never_waits(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_ID3_MK1)
+    self.hold(state)
+    self.assertNotEqual(self.launch(state, 0.0), [mebcan.ACC_HMS_HOLD])
+
   def test_meb_never_allows_it(self):
     state = H.make_state_machine(CAR.VOLKSWAGEN_ID3_MK1)
     self.assertFalse(self.held_updates(state, 10 * state.ENGINE_STOP_FRAMES))

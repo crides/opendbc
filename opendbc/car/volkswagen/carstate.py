@@ -33,6 +33,7 @@ class CarState(CarStateBase, MadsCarState):
     self.speed_limit_predicative_type = 0
     self.force_rhd_for_bsm = False
     self.acc_18_stock_values = {}
+    self.engine_rpm = None  # MQBevo: Motor_12 MO_Drehzahl_01, None when not seen lately
     self.acc_19_stock_values = {}
     self.acc_type = 0
     self.hca_status_last = None
@@ -451,6 +452,12 @@ class CarState(CarStateBase, MadsCarState):
     ret.espDisabled = bool(pt_cp.vl["ESP_21"]["ESP_Tastung_passiv"]) # this is also true for ESC Sport mode
     ret.espActive   = bool(pt_cp.vl["ESP_21"]["ESP_Eingriff"])
     self.acc_18_stock_values = ext_cp.vl["ACC_18"]
+    if self.CP.flags & VolkswagenFlags.MQB_EVO:
+      # engine speed, for the hold not to release while an auto-stopped engine is still starting (None: not seen lately)
+      motor_12 = alt_cp.vl["Motor_12"]  # parsed from its first read on
+      rpm_ts = alt_cp.ts_nanos["Motor_12"]["MO_Drehzahl_01"]
+      fresh = rpm_ts > 0 and alt_cp.last_nonempty_nanos - rpm_ts < 0.5e9
+      self.engine_rpm = motor_12["MO_Drehzahl_01"] if fresh else None
     self.acc_19_stock_values = ext_cp.vl["ACC_19"]
 
     self.ea_hud_stock_values = cam_cp.vl["EA_02"] if self.CP.flags & VolkswagenFlags.STOCK_EA_PRESENT else {}

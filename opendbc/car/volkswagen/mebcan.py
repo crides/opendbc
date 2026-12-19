@@ -174,6 +174,10 @@ class MebLongStateMachine:
   # the hold release: the restart then runs while the planner decides to go. A stopped lead reads <0.1 m/s on radar
   ENGINE_START_LEAD_SPEED = 0.2  # m/s, radar reads 0.25 m/s steps: its first step
   ENGINE_START_FRAMES = 2  # updates over it, against a one-off reading
+  # an auto-stopped engine takes ~0.8 s to start (crank to idle, test drives): keep the hold until it runs, so the
+  # release never comes without drive torque. Unknown engine speed doesn't wait; nor does a start taking too long
+  ENGINE_RUNNING_RPM = 500
+  ENGINE_WAIT_MAX = 3.0  # s
 
   def __init__(self, CP, CCP):
     self.CCP = CCP
@@ -195,6 +199,9 @@ class MebLongStateMachine:
     self.held_frames = 0  # updates spent held at a stop with the lead stopped
     self.engine_stop_allowed = False  # MQBevo: ACC_StartStopp_Info 0, read by create_acc_accel_control
     self.lead_off_frames = 0  # updates held with the lead moving off
+    self.ENGINE_WAIT_MAX_FRAMES = round(self.ENGINE_WAIT_MAX / (DT_CTRL * CCP.ACC_CONTROL_STEP))
+    self.engine_wait_frames = 0  # updates the release has waited for the engine
+    self.waiting_for_engine = False
     self.engine_start_early = False  # MQBevo: ACC_StartStopp_Info 2 before the hold releases, read by create_acc_accel_control
 
   def _get_acc_status(self, CS, CC) -> int:
@@ -234,6 +241,13 @@ class MebLongStateMachine:
     if self.mqb_evo:
       # an early hold can confirm before the planner thinks it stopped; only launch when it wants to go
       starting = starting and CC.actuators.accel > self.HOLD_RELEASE_ACCEL
+    # MQBevo: from a hold, release only once the engine runs (it may be auto-stopped)
+    rpm = getattr(CS, 'engine_rpm', None)
+    engine_off = rpm is not None and rpm < self.ENGINE_RUNNING_RPM
+    from_hold = self.prev_acc_hold_type == self.acc_hold_type_vals['HALTEN']
+    self.waiting_for_engine = (self.mqb_evo and starting and from_hold and engine_off and
+                               self.engine_wait_frames < self.ENGINE_WAIT_MAX_FRAMES)
+    self.engine_wait_frames = self.engine_wait_frames + 1 if self.waiting_for_engine else 0
     long_active = CC.longActive and not CS.out.accFaulted  # catches it one frame earlier, not sure if needed
 
     if not long_active:
@@ -251,6 +265,8 @@ class MebLongStateMachine:
 
       if stopping:
         acc_hold_type = self.acc_hold_type_vals['HALTEN']  # stopping/stopped, allowed at any time
+      elif self.waiting_for_engine:
+        acc_hold_type = self.acc_hold_type_vals['HALTEN']  # the planner wants to go: keep holding until the engine runs
       elif starting:
         acc_hold_type = self.acc_hold_type_vals['ANFAHREN']  # resume after reaching full stop
       elif (self.mqb_evo and self.prev_acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and
@@ -315,7 +331,7 @@ class MebLongStateMachine:
       self.lead_off_frames = self.lead_off_frames + 1 if lead_off else (self.lead_off_frames if self.engine_start_early else 0)
     else:
       self.lead_off_frames = 0
-    self.engine_start_early = self.lead_off_frames >= self.ENGINE_START_FRAMES
+    self.engine_start_early = self.lead_off_frames >= self.ENGINE_START_FRAMES or self.waiting_for_engine
     if self.engine_start_early:
       self.held_frames = 0
       self.engine_stop_allowed = False
