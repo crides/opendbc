@@ -12,12 +12,12 @@ MQB_EVO = (CAR.VOLKSWAGEN_GOLF_MK8, CAR.SEAT_LEON_MK4, CAR.AUDI_A3_MK4)
 
 
 @pytest.mark.parametrize("car", MQB_EVO)
-def test_mqbevo_long_on_without_alpha_toggle(car):
-  CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], alpha_long=False, is_release=False, docs=False)
-  assert CP.openpilotLongitudinalControl and not CP.pcmCruise
-  assert CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL
-  # the alpha toggle is not offered: openpilot reads it whenever it is available
-  assert not CP.alphaLongitudinalAvailable
+@pytest.mark.parametrize("alpha_long", (False, True))
+def test_mqbevo_long_follows_the_alpha_toggle(car, alpha_long):
+  CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], alpha_long=alpha_long, is_release=False, docs=False)
+  assert CP.alphaLongitudinalAvailable
+  assert CP.openpilotLongitudinalControl == alpha_long and CP.pcmCruise == (not alpha_long)
+  assert bool(CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL) == alpha_long
 
 
 def test_meb_long_still_behind_alpha_toggle():

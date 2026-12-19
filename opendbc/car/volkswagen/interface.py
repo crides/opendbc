@@ -163,18 +163,12 @@ class CarInterface(CarInterfaceBase):
       ret.radarDelay = 0.15
 
     ret.alphaLongitudinalAvailable = ret.networkLocation == NetworkLocation.gateway or docs or bool(ret.flags & VolkswagenFlags.DISABLE_RADAR)
-    # MQBevo: openpilot longitudinal by default, without the alpha toggle (as on the crides mqbevo stack)
-    mqb_evo_long = bool(ret.flags & VolkswagenFlags.MQB_EVO) and ret.alphaLongitudinalAvailable
-    if (alpha_long or mqb_evo_long) and ret.alphaLongitudinalAvailable:
+    if alpha_long and ret.alphaLongitudinalAvailable:
       # Proof-of-concept, prep for E2E only. No radar points available. Panda ALLOW_DEBUG firmware required.
       ret.openpilotLongitudinalControl = True
       safety_configs[0].safetyParam |= VolkswagenSafetyFlags.LONG_CONTROL.value
       if ret.transmissionType == TransmissionType.manual:
         ret.minEnableSpeed = 4.5
-    if mqb_evo_long and not docs:
-      # not an alpha feature here: openpilot's UI, card and sunnylink read the alpha toggle whenever it is
-      # available, and with it off would show and treat the car as stock cruise (the speed dial, no lead)
-      ret.alphaLongitudinalAvailable = False
 
     # Per-vehicle overrides
 
