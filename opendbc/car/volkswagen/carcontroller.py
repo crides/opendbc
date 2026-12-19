@@ -204,7 +204,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                            self.long_limit_control.get_lower_limit() if CC_IC.longComfortMode else 0.,
                                                            accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held,
                                                            CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available,
-                                                           CS.acc_18_stock_values, stopping_distance))
+                                                           CS.acc_18_stock_values, stopping_distance,
+                                                           engine_stop_allowed=self.meb_long_state.engine_stop_allowed))
 
       else:
         starting = actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25)
@@ -284,7 +285,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         can_sends.append(self.CCS.create_acc_hud_control(self.packer_pt, self.CAN.pt, acc_hud_status, hud_control.setSpeed * CV.MS_TO_KPH,
                                                          hud_control.leadVisible, hud_control.leadDistanceBars + 1, show_distance_bars,
                                                          CS.esp_hold_confirmation, distance, gap, fcw_alert, acc_hud_event, speed_limit,
-                                                         CS.acc_19_stock_values))
+                                                         CS.acc_19_stock_values, mqb_evo=bool(self.CP.flags & VolkswagenFlags.MQB_EVO)))
 
       else:
         lead_distance = 0

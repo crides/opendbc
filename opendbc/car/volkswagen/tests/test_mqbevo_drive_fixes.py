@@ -1,0 +1,82 @@
+"""MQBevo fixes from the ic-1.0 test drives: the distance rocker, the engine auto stop at a hold, the cluster's ACC display."""
+from types import SimpleNamespace
+import unittest
+
+from opendbc.car import structs
+from opendbc.car.volkswagen import mebcan
+from opendbc.car.volkswagen.values import CAR, CarControllerParams
+from opendbc.car.volkswagen.tests import test_meb_long_state as _long_state
+
+# the long state tests' builders, without collecting their TestCase a second time
+H = SimpleNamespace(**{name: getattr(_long_state.TestMebLongStateMachine, name)
+                       for name in ('make_state_machine', 'make_car_state', 'make_car_control', 'make_car_control_sp')})
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+GapAdjust = structs.CarState.ButtonEvent.Type.gapAdjustCruise
+
+
+class TestDistanceRocker(unittest.TestCase):
+  def test_both_rocker_directions_are_a_gap_press(self):
+    CP = SimpleNamespace(carFingerprint=CAR.VOLKSWAGEN_GOLF_MK8, flags=CAR.VOLKSWAGEN_GOLF_MK8.config.flags)
+    ccp = CarControllerParams(CP)
+    for buttons in (ccp.BUTTONS, ccp.BUTTONS_ALT):
+      gap = next(b for b in buttons if b.event_type == GapAdjust)
+      self.assertEqual(gap.can_msg, "GRA_Verstellung_Zeitluecke")
+      for value in (1, 2, 3):
+        self.assertIn(value, gap.values)
+      self.assertNotIn(0, gap.values)
+
+
+class TestEngineAutoStop(unittest.TestCase):
+  def held_updates(self, state, n, lead_v=0.0, enabled=True):
+    CS = H.make_car_state(v_ego=0.0, esp_hold=True, esp_standstill=True)
+    CC = H.make_car_control(enabled=enabled, long_active=enabled, long_state=LongCtrlState.stopping, accel=-0.5)
+    CC_SP = H.make_car_control_sp(lead_status=True, lead_v=lead_v, lead_drel=4.0)
+    for _ in range(n):
+      state.update(CS, CC, CC_SP, -0.5)
+    return state.engine_stop_allowed
+
+  def test_mqbevo_allows_the_auto_stop_after_the_delay(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
+    self.assertFalse(self.held_updates(state, state.ENGINE_STOP_FRAMES - 1))
+    self.assertTrue(self.held_updates(state, 1))
+
+  def test_a_lead_moving_off_withdraws_it_and_restarts_the_wait(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_GOLF_MK8)
+    self.assertTrue(self.held_updates(state, state.ENGINE_STOP_FRAMES))
+    self.assertFalse(self.held_updates(state, 1, lead_v=1.5))
+    self.assertFalse(self.held_updates(state, state.ENGINE_STOP_FRAMES - 1))
+
+  def test_meb_never_allows_it(self):
+    state = H.make_state_machine(CAR.VOLKSWAGEN_ID3_MK1)
+    self.assertFalse(self.held_updates(state, 10 * state.ENGINE_STOP_FRAMES))
+
+  def test_start_stop_info_values(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import Bus
+    from opendbc.car.volkswagen.values import DBC
+    CP = SimpleNamespace(carFingerprint=CAR.VOLKSWAGEN_GOLF_MK8, flags=CAR.VOLKSWAGEN_GOLF_MK8.config.flags)
+    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+
+    def info(hold_type, stop_allowed):
+      (addr, dat, bus), *_ = mebcan.create_acc_accel_control(packer, 0, CP, 0, True, 0, 0, 0, 0, 0.0, mebcan.ACC_CTRL_ACTIVE, hold_type,
+                                                             False, False, True, 0.0, False, {}, engine_stop_allowed=stop_allowed)
+      from opendbc.can.dbc import DBC as D
+      sig = next(m for m in D(DBC[CP.carFingerprint][Bus.pt]).msgs.values() if m.address == addr).sigs["ACC_StartStopp_Info"]
+      return sig.get_raw_value(dat)
+    self.assertEqual(info(mebcan.ACC_HMS_HOLD, False), 1)
+    self.assertEqual(info(mebcan.ACC_HMS_HOLD, True), 0)
+    self.assertEqual(info(mebcan.ACC_HMS_RELEASE, False), 2)
+
+
+class TestDisplayPrio(unittest.TestCase):
+  def test_mqbevo_matches_stock(self):
+    prio = mebcan.get_acc_display_prio
+    self.assertEqual(prio(mebcan.ACC_HUD_ACTIVE, False, False, True), 2)
+    self.assertEqual(prio(mebcan.ACC_HUD_OVERRIDE, False, False, True), 2)
+    self.assertEqual(prio(mebcan.ACC_HUD_ACTIVE, False, True, True), 1)  # distance bars pop up
+    self.assertEqual(prio(mebcan.ACC_HUD_ACTIVE, True, False, True), 0)  # fcw
+    self.assertEqual(prio(mebcan.ACC_HUD_ENABLED, False, False, True), 3)
+
+  def test_meb_keeps_its_constant_prio(self):
+    self.assertEqual(mebcan.get_acc_display_prio(mebcan.ACC_HUD_ACTIVE, False, False, False), 1)

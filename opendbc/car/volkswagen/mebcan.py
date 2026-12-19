@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from opendbc.can import CANDefine
-from opendbc.car import Bus, structs
+from opendbc.car import DT_CTRL, Bus, structs
 from opendbc.car.volkswagen.mebutils import map_speed_to_acc_tempolimit
 from opendbc.car.volkswagen.values import DBC, VolkswagenFlags
 from opendbc.car.volkswagen.speed_limit_manager import PSD_TYPE_CURV_SPEED
@@ -166,6 +166,10 @@ class MebLongStateMachine:
   HOLD_START_ACCEL = -0.2  # m/s^2, planner must be braking to start an early hold
   HOLD_LEAD_SPEED = 0.5  # m/s, only early-hold behind a lead that is (nearly) stopped
   HOLD_RELEASE_ACCEL = 0.1  # m/s^2, keep an early hold (and don't launch from it) until the planner wants to go
+  # MQBevo stock allows the engine auto stop (ACC_StartStopp_Info 0) ~2.2 s into a hold, and withdraws it
+  # (1, the engine restarts) as soon as the lead moves off (seen at 1.2-2 m/s), before the hold releases
+  ENGINE_STOP_DELAY = 2.2  # s
+  ENGINE_RESTART_LEAD_SPEED = 1.0  # m/s
 
   def __init__(self, CP, CCP):
     self.CCP = CCP
@@ -183,6 +187,9 @@ class MebLongStateMachine:
     self.prev_acc_hold_type = self.acc_hold_type_vals['KEINE_ANFORDERUNG']  # no request
     self.stopping_distance = None  # latched ACC_Anhalteweg for the current hold request
     self.acc_status = self.acc_status_vals['ACC_OFF_HAUPTSCHALTER_AUS']  # last acc status, read by HUD msg
+    self.ENGINE_STOP_FRAMES = round(self.ENGINE_STOP_DELAY / (DT_CTRL * CCP.ACC_CONTROL_STEP))
+    self.held_frames = 0  # updates spent held at a stop with the lead stopped
+    self.engine_stop_allowed = False  # MQBevo: ACC_StartStopp_Info 0, read by create_acc_accel_control
 
   def _get_acc_status(self, CS, CC) -> int:
     # stateless
@@ -287,6 +294,15 @@ class MebLongStateMachine:
       self.stopping_distance = None
     stopping_distance = self.stopping_distance if self.stopping_distance is not None else self.CCP.STOPPING_DISTANCE
 
+    # MQBevo: allow the engine auto stop once held for a while behind a stopped lead (or none), like stock
+    lead = getattr(CC_SP, 'leadOne', None)
+    lead_moving = lead is not None and lead.status and lead.vLead > self.ENGINE_RESTART_LEAD_SPEED
+    if self.mqb_evo and CC.enabled and held and not lead_moving:
+      self.held_frames += 1
+    else:
+      self.held_frames = 0
+    self.engine_stop_allowed = self.held_frames >= self.ENGINE_STOP_FRAMES
+
     # driving off from a hold (drives ACC_Anfahren; MQBevo stock never sets it)
     leaving_standstill = acc_hold_type == self.acc_hold_type_vals['ANFAHREN'] and not self.mqb_evo
 
@@ -324,7 +340,7 @@ class SunnypilotMebLongStateMachine(MebLongStateMachine):
 
 def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk, lower_jerk, upper_control_limit, lower_control_limit,
                              accel, acc_control, acc_hold_type, braking_to_stop, leaving_standstill, held, speed,
-                             travel_assist_available, acc_18, stopping_distance=None):
+                             travel_assist_available, acc_18, stopping_distance=None, engine_stop_allowed=False):
   # active longitudinal control disables one pedal driving (regen mode) while using overriding mechnism
   # error mitigation when stopping or stopped: (newer gen cars can be very sensitive)
   # - send 0 m stopping distance for cars in kind of parameterized stopping mode (stopping accel -0.2 seen for those cars)
@@ -349,7 +365,7 @@ def create_acc_accel_control(packer, bus, CP, acc_type, acc_enabled, upper_jerk,
   values.update({
     "ACC_Typ":                    acc_type,
     "ACC_Status_ACC":             acc_control,
-    "ACC_StartStopp_Info":        2 if engine_start_request else (1 if acc_enabled else 0),
+    "ACC_StartStopp_Info":        2 if engine_start_request else (0 if engine_stop_allowed else (1 if acc_enabled else 0)),
     "ACC_Sollbeschleunigung_02":  accel,
     "ACC_zul_Regelabw_unten":     lower_control_limit if acc_control in (ACC_CTRL_ACTIVE, ACC_CTRL_OVERRIDE) and not full_stop_no_start else 0,
     "ACC_zul_Regelabw_oben":      upper_control_limit if acc_control in (ACC_CTRL_ACTIVE, ACC_CTRL_OVERRIDE) and not full_stop_no_start else 0,
@@ -409,7 +425,20 @@ def get_desired_gap(distance_bars, desired_gap, current_gap_signal):
   return gap
 
 
-def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, acc_19):
+def get_acc_display_prio(acc_control, fcw_alert, show_distance_bars, mqb_evo):
+  # 0 highest .. 3 none. MQBevo stock: 2 while regulating, 1 only while the distance bars pop up, 3 off or standby;
+  # a constant 1 keeps the cluster's ACC pop-up (the set speed) in front of the lead car and distance bars
+  engaged = acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE)
+  if fcw_alert and engaged:
+    return 0
+  if not mqb_evo:
+    return 1
+  if show_distance_bars and engaged:
+    return 1
+  return 2 if engaged else 3
+
+
+def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, distance_bars, show_distance_bars, esp_hold, distance, desired_gap, fcw_alert, acc_event, speed_limit, acc_19, mqb_evo=False):
 
   values = acc_19
   values.update({
@@ -417,7 +446,7 @@ def create_acc_hud_control(packer, bus, acc_control, set_speed, lead_visible, di
     "ACC_Tempolimit":                map_speed_to_acc_tempolimit(speed_limit) if acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # display speed limits (message type defined by ACC_Events)
     "ACC_Wunschgeschw_02":           set_speed if set_speed < 250 else 327.36,
     "ACC_Gesetzte_Zeitluecke":       distance_bars, # 5 distance bars available (3 are used by OP)
-    "ACC_Display_Prio":              0 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 1, # probably keeping warning in front
+    "ACC_Display_Prio":              get_acc_display_prio(acc_control, fcw_alert, show_distance_bars, mqb_evo),
     "ACC_Optischer_Fahrerhinweis":   1 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # enables optical warning
     "ACC_Akustischer_Fahrerhinweis": 3 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # enables sound warning
     "ACC_Texte_Zusatzanz_02":        11 if fcw_alert and acc_control in (ACC_HUD_ACTIVE, ACC_HUD_OVERRIDE) else 0, # type of warning: Break!
